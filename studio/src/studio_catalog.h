@@ -31,22 +31,36 @@ struct PortSpec {
     uint32_t    custom_type_version = 0;
     bool        is_required         = false;
     bool        default_visible     = true;
+    std::string default_value_json;
+    std::string description;
+};
+
+struct ConfigParamSpec {
+    std::string param_id;
+    std::string display_name;
+    uint32_t    data_type           = RPA_TYPE_STRING;
+    bool        is_required         = false;
+    bool        bindable_as_input   = false;
+    std::string default_value_json;
+    std::string constraints_json;
     std::string description;
 };
 
 struct NodeSpec {
-    std::string               module_id;
-    std::string               display_name;
-    std::string               category;
-    std::string               version;
-    int32_t                   node_kind = RPA_NODE_ACTION;
-    bool                      is_builtin = false;
-    std::string               dll_path;
-    std::string               ui_dll_path;
-    std::vector<ExecPortSpec> exec_in;
-    std::vector<ExecPortSpec> exec_out;
-    std::vector<PortSpec>     inputs;
-    std::vector<PortSpec>     outputs;
+    std::string                  module_id;
+    std::string                  display_name;
+    std::string                  category;
+    std::string                  version;
+    std::string                  description;
+    int32_t                      node_kind = RPA_NODE_ACTION;
+    bool                         is_builtin = false;
+    std::string                  dll_path;
+    std::string                  ui_dll_path;
+    std::vector<ExecPortSpec>    exec_in;
+    std::vector<ExecPortSpec>    exec_out;
+    std::vector<PortSpec>        inputs;
+    std::vector<PortSpec>        outputs;
+    std::vector<ConfigParamSpec> config_params;
 };
 
 class NodeCatalog {

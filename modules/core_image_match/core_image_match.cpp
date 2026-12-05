@@ -82,7 +82,7 @@ const RpaExecPortDescriptor kExecOut[] = {
 const RpaInputPortDescriptor kInputs[] = {
     { "source_image",   "來源影像",   RPA_TYPE_IMAGE,   nullptr, 0, 1, {0,0,0}, MakeNullValue(),     "待搜尋的大圖 (BGRA8)" },
     { "template_image", "模板影像",   RPA_TYPE_IMAGE,   nullptr, 0, 0, {0,0,0}, MakeNullValue(),     "目標小圖模板 (BGRA8，未連線時可使用設定之 template_path)" },
-    { "threshold",      "相似度門檻", RPA_TYPE_FLOAT64, nullptr, 0, 0, {0,0,0}, MakeFloatValue(0.90), "比對成功最低分數 (0.0 ~ 1.0)" }
+    { "threshold",      "相似度門檻", RPA_TYPE_FLOAT64, nullptr, 0, 0, {0,0,0}, MakeNullValue(),     "覆寫比對成功最低分數 (0.0 ~ 1.0，未連線則用節點設定)" }
 };
 
 const RpaOutputPortDescriptor kOutputs[] = {

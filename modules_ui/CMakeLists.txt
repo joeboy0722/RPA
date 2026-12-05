@@ -3,17 +3,18 @@
 
 add_library(rpa_ui_helpers STATIC
     common_ui/rpa_ui_pickers.cpp
+    common_ui/rpa_ui_kit.cpp
 )
 target_include_directories(rpa_ui_helpers PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/common_ui"
 )
-target_link_libraries(rpa_ui_helpers PUBLIC rpa_common user32 gdi32)
+target_link_libraries(rpa_ui_helpers PUBLIC rpa_common rpa_ui_theme user32 gdi32 dwmapi)
 
 rpa_add_module_ui(core_delay_ui
     USE_COMMON
     OUTPUT_NAME "core.delay.ui"
     SOURCES core_delay_ui/core_delay_ui.cpp
-    SYS_LIBS user32 gdi32
+    SYS_LIBS rpa_ui_helpers user32 gdi32
 )
 
 rpa_add_module_ui(core_mouse_ui
@@ -34,7 +35,7 @@ rpa_add_module_ui(core_keyboard_ui
     USE_COMMON
     OUTPUT_NAME "core.keyboard.ui"
     SOURCES core_keyboard_ui/core_keyboard_ui.cpp
-    SYS_LIBS user32 gdi32
+    SYS_LIBS rpa_ui_helpers user32 gdi32
 )
 
 rpa_add_module_ui(core_capture_ui
@@ -55,5 +56,5 @@ rpa_add_module_ui(core_clipboard_ui
     USE_COMMON
     OUTPUT_NAME "core.clipboard.ui"
     SOURCES core_clipboard_ui/core_clipboard_ui.cpp
-    SYS_LIBS user32 gdi32
+    SYS_LIBS rpa_ui_helpers user32 gdi32
 )

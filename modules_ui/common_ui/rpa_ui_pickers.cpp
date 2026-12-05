@@ -1,5 +1,7 @@
 #include "rpa_ui_pickers.h"
+#include "rpa_dpi_utils.h"
 #include "rpa_os_utils.h"
+#include "rpa_theme_tokens.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -10,25 +12,102 @@ namespace rpa::ui {
 namespace {
 
 struct PickerState {
-    bool  rect_mode   = false;
-    bool  dragging    = false;
-    bool  done        = false;
-    bool  confirmed   = false;
-    POINT start_pt{};
-    POINT cur_pt{};
-    int   vx = 0;
-    int   vy = 0;
-    int   vw = 0;
-    int   vh = 0;
+    bool    rect_mode    = false;
+    bool    dragging     = false;
+    bool    done         = false;
+    bool    confirmed    = false;
+    POINT   start_pt{};
+    POINT   cur_pt{};
+    int     vx           = 0;
+    int     vy           = 0;
+    int     vw           = 0;
+    int     vh           = 0;
+    HDC     snap_dc      = nullptr;
+    HBITMAP snap_bmp     = nullptr;
+    HGDIOBJ snap_old     = nullptr;
 };
 
-RECT NormalizeRect(POINT a, POINT b) {
+RECT NormalizeRect(POINT a, POINT b, bool lock_square = false) {
+    if (lock_square) {
+        int dx = b.x - a.x;
+        int dy = b.y - a.y;
+        int side = std::max(std::abs(dx), std::abs(dy));
+        b.x = a.x + (dx >= 0 ? side : -side);
+        b.y = a.y + (dy >= 0 ? side : -side);
+    }
     RECT r{};
     r.left   = (a.x < b.x) ? a.x : b.x;
     r.top    = (a.y < b.y) ? a.y : b.y;
     r.right  = (a.x > b.x) ? a.x : b.x;
     r.bottom = (a.y > b.y) ? a.y : b.y;
     return r;
+}
+
+void DrawMagnifierHud(HDC hdc, const PickerState& st) {
+    int cx = st.cur_pt.x - st.vx;
+    int cy = st.cur_pt.y - st.vy;
+
+    const int zoom = 8;
+    const int src_r = 9; /* 19x19 pixels */
+    const int mag_sz = (src_r * 2 + 1) * zoom; /* 152x152 */
+    const int hud_h = mag_sz + 40;
+
+    int hx = cx + 22;
+    int hy = cy + 22;
+    if (hx + mag_sz + 8 > st.vw) hx = cx - mag_sz - 22;
+    if (hy + hud_h + 8 > st.vh) hy = cy - hud_h - 22;
+
+    RECT card{ hx, hy, hx + mag_sz + 4, hy + hud_h };
+    HBRUSH bg = ::CreateSolidBrush(rpa::theme::kBgPanel.ToColorRef());
+    HPEN   bd = ::CreatePen(PS_SOLID, 1, rpa::theme::kBorderStrong.ToColorRef());
+    HGDIOBJ ob = ::SelectObject(hdc, bg);
+    HGDIOBJ op = ::SelectObject(hdc, bd);
+    ::Rectangle(hdc, card.left, card.top, card.right, card.bottom);
+    ::SelectObject(hdc, ob);
+    ::SelectObject(hdc, op);
+    ::DeleteObject(bd);
+    ::DeleteObject(bg);
+
+    if (st.snap_dc) {
+        ::SetStretchBltMode(hdc, COLORONCOLOR);
+        ::StretchBlt(
+            hdc, hx + 2, hy + 2, mag_sz, mag_sz,
+            st.snap_dc, cx - src_r, cy - src_r, src_r * 2 + 1, src_r * 2 + 1,
+            SRCCOPY
+        );
+    }
+
+    /* 中心十字線 */
+    int mid_x = hx + 2 + src_r * zoom + zoom / 2;
+    int mid_y = hy + 2 + src_r * zoom + zoom / 2;
+    HPEN cross_pen = ::CreatePen(PS_SOLID, 1, rpa::theme::kAccent.ToColorRef());
+    HGDIOBJ ocp = ::SelectObject(hdc, cross_pen);
+    ::MoveToEx(hdc, hx + 2, mid_y, nullptr);
+    ::LineTo(hdc, hx + 2 + mag_sz, mid_y);
+    ::MoveToEx(hdc, mid_x, hy + 2, nullptr);
+    ::LineTo(hdc, mid_x, hy + 2 + mag_sz);
+    ::SelectObject(hdc, ocp);
+    ::DeleteObject(cross_pen);
+
+    /* 讀數（座標 + #RRGGBB） */
+    COLORREF px_col = st.snap_dc ? ::GetPixel(st.snap_dc, cx, cy) : RGB(0, 0, 0);
+    wchar_t info[96];
+    std::swprintf(info, 96, L"X:%ld Y:%ld  #%02X%02X%02X",
+                  st.cur_pt.x, st.cur_pt.y,
+                  GetRValue(px_col), GetGValue(px_col), GetBValue(px_col));
+
+    HFONT f = rpa::theme::CreateScaledUiFont(96, 11.0f, FW_NORMAL, true);
+    HGDIOBJ of = ::SelectObject(hdc, f);
+    ::SetBkMode(hdc, TRANSPARENT);
+    ::SetTextColor(hdc, rpa::theme::kTextPrimary.ToColorRef());
+    RECT tr{ hx + 4, hy + mag_sz + 4, hx + mag_sz, hy + mag_sz + 24 };
+    ::DrawTextW(hdc, info, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    ::SetTextColor(hdc, rpa::theme::kTextSecondary.ToColorRef());
+    RECT tip{ hx + 4, hy + mag_sz + 22, hx + mag_sz, hy + hud_h - 2 };
+    ::DrawTextW(hdc, L"左鍵確認 · 方向鍵微調 · ESC取消", -1, &tip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ::SelectObject(hdc, of);
+    ::DeleteObject(f);
 }
 
 LRESULT CALLBACK OverlayPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -41,11 +120,32 @@ LRESULT CALLBACK OverlayPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE && st) {
+            if (!st) break;
+            if (wParam == VK_ESCAPE) {
                 st->confirmed = false;
                 st->done      = true;
                 ::DestroyWindow(hwnd);
                 return 0;
+            }
+            if (!st->rect_mode) {
+                if (wParam == VK_RETURN) {
+                    st->confirmed = true;
+                    st->done      = true;
+                    ::DestroyWindow(hwnd);
+                    return 0;
+                }
+                int dx = 0, dy = 0;
+                if (wParam == VK_LEFT)  dx = -1;
+                if (wParam == VK_RIGHT) dx = 1;
+                if (wParam == VK_UP)    dy = -1;
+                if (wParam == VK_DOWN)  dy = 1;
+                if (dx != 0 || dy != 0) {
+                    st->cur_pt.x += dx;
+                    st->cur_pt.y += dy;
+                    ::SetCursorPos(st->cur_pt.x, st->cur_pt.y);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
             break;
         case WM_RBUTTONUP:
@@ -90,96 +190,127 @@ LRESULT CALLBACK OverlayPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 return 0;
             }
             break;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = ::BeginPaint(hwnd, &ps);
-            RECT cli{};
-            ::GetClientRect(hwnd, &cli);
-            HBRUSH bg = ::CreateSolidBrush(RGB(10, 20, 35));
-            ::FillRect(hdc, &cli, bg);
-            ::DeleteObject(bg);
-
             if (st) {
-                int cx = st->cur_pt.x - st->vx;
-                int cy = st->cur_pt.y - st->vy;
-                HPEN cross_pen = ::CreatePen(PS_SOLID, 1, RGB(0, 255, 180));
-                HGDIOBJ old_pen = ::SelectObject(hdc, cross_pen);
-                ::MoveToEx(hdc, cx, 0, nullptr);
-                ::LineTo(hdc, cx, cli.bottom);
-                ::MoveToEx(hdc, 0, cy, nullptr);
-                ::LineTo(hdc, cli.right, cy);
-                ::SelectObject(hdc, old_pen);
-                ::DeleteObject(cross_pen);
+                HDC mem = ::CreateCompatibleDC(hdc);
+                HBITMAP bmp = ::CreateCompatibleBitmap(hdc, st->vw, st->vh);
+                HGDIOBJ obmp = ::SelectObject(mem, bmp);
 
-                wchar_t info[128]{};
-                if (st->rect_mode && st->dragging) {
-                    RECT nr = NormalizeRect(st->start_pt, st->cur_pt);
-                    RECT local{ nr.left - st->vx, nr.top - st->vy, nr.right - st->vx, nr.bottom - st->vy };
-                    HPEN rpen = ::CreatePen(PS_SOLID, 3, RGB(255, 50, 50));
-                    HGDIOBJ op = ::SelectObject(hdc, rpen);
-                    HGDIOBJ ob = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
-                    ::Rectangle(hdc, local.left, local.top, local.right, local.bottom);
-                    ::SelectObject(hdc, ob);
-                    ::SelectObject(hdc, op);
-                    ::DeleteObject(rpen);
-
-                    std::swprintf(info, 128, L"框選: (%ld, %ld)  %ld x %ld   [放開確認 / ESC 取消]",
-                        nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top);
+                if (st->snap_dc) {
+                    ::BitBlt(mem, 0, 0, st->vw, st->vh, st->snap_dc, 0, 0, SRCCOPY);
                 } else {
-                    std::swprintf(info, 128, L"座標: (%ld, %ld)   [%s / 右鍵或 ESC 取消]",
-                        st->cur_pt.x, st->cur_pt.y,
-                        st->rect_mode ? L"左鍵拖曳框選區域" : L"左鍵點擊取點");
+                    HBRUSH bg = ::CreateSolidBrush(RGB(20, 22, 26));
+                    RECT full{ 0, 0, st->vw, st->vh };
+                    ::FillRect(mem, &full, bg);
+                    ::DeleteObject(bg);
                 }
-                ::SetBkMode(hdc, OPAQUE);
-                ::SetBkColor(hdc, RGB(20, 20, 20));
-                ::SetTextColor(hdc, RGB(255, 255, 120));
-                ::TextOutW(hdc, cx + 14, cy + 14, info, static_cast<int>(std::wcslen(info)));
+
+                if (st->rect_mode && st->dragging) {
+                    bool sq = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    RECT r = NormalizeRect(st->start_pt, st->cur_pt, sq);
+                    int rx = r.left - st->vx;
+                    int ry = r.top  - st->vy;
+                    int rw = r.right - r.left;
+                    int rh = r.bottom - r.top;
+                    HPEN pen = ::CreatePen(PS_SOLID, 2, rpa::theme::kAccent.ToColorRef());
+                    HGDIOBJ op = ::SelectObject(mem, pen);
+                    HGDIOBJ ob = ::SelectObject(mem, ::GetStockObject(NULL_BRUSH));
+                    ::Rectangle(mem, rx, ry, rx + rw, ry + rh);
+                    ::SelectObject(mem, ob);
+                    ::SelectObject(mem, op);
+                    ::DeleteObject(pen);
+
+                    /* 尺寸氣泡 */
+                    wchar_t dim[96];
+                    std::swprintf(dim, 96, L"%ld, %ld   %d × %d", r.left, r.top, rw, rh);
+                    RECT tag{ rx, std::max(4, ry - 26), rx + 210, std::max(26, ry - 4) };
+                    HBRUSH tbg = ::CreateSolidBrush(rpa::theme::kBgPanel.ToColorRef());
+                    ::FillRect(mem, &tag, tbg);
+                    ::DeleteObject(tbg);
+                    HFONT f = rpa::theme::CreateScaledUiFont(96, 11.5f, FW_SEMIBOLD, true);
+                    HGDIOBJ of = ::SelectObject(mem, f);
+                    ::SetBkMode(mem, TRANSPARENT);
+                    ::SetTextColor(mem, rpa::theme::kTextPrimary.ToColorRef());
+                    ::DrawTextW(mem, dim, -1, &tag, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    ::SelectObject(mem, of);
+                    ::DeleteObject(f);
+                } else if (!st->rect_mode) {
+                    DrawMagnifierHud(mem, *st);
+                }
+
+                ::BitBlt(hdc, 0, 0, st->vw, st->vh, mem, 0, 0, SRCCOPY);
+                ::SelectObject(mem, obmp);
+                ::DeleteObject(bmp);
+                ::DeleteDC(mem);
             }
             ::EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_DESTROY:
             if (st) st->done = true;
-            ::PostMessageW(nullptr, WM_NULL, 0, 0);
             return 0;
     }
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 bool RunOverlayPicker(HWND owner, PickerState& st) {
+    bool was_visible = owner && ::IsWindowVisible(owner);
+    if (was_visible) {
+        ::ShowWindow(owner, SW_HIDE);
+        ::Sleep(80);
+    }
+
     st.vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
     st.vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
     st.vw = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
     st.vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (st.vw <= 0 || st.vh <= 0) return false;
+    if (st.vw <= 0 || st.vh <= 0) {
+        st.vx = 0; st.vy = 0;
+        st.vw = ::GetSystemMetrics(SM_CXSCREEN);
+        st.vh = ::GetSystemMetrics(SM_CYSCREEN);
+    }
+    ::GetCursorPos(&st.cur_pt);
 
-    const wchar_t* cls = L"RpaUiScreenOverlayPicker";
+    /* 先擷取全虛擬桌面畫面供放大鏡與流暢繪製 */
+    HDC scr = ::GetDC(nullptr);
+    if (scr) {
+        st.snap_dc  = ::CreateCompatibleDC(scr);
+        st.snap_bmp = ::CreateCompatibleBitmap(scr, st.vw, st.vh);
+        if (st.snap_dc && st.snap_bmp) {
+            st.snap_old = ::SelectObject(st.snap_dc, st.snap_bmp);
+            ::BitBlt(st.snap_dc, 0, 0, st.vw, st.vh, scr, st.vx, st.vy, SRCCOPY);
+        }
+        ::ReleaseDC(nullptr, scr);
+    }
+
     HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    const wchar_t* cls_name = L"RpaUiScreenOverlayPickerV2";
     WNDCLASSEXW wc{};
-    if (!::GetClassInfoExW(hInst, cls, &wc)) {
+    if (!::GetClassInfoExW(hInst, cls_name, &wc)) {
         wc.cbSize        = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc   = &OverlayPickerProc;
         wc.hInstance     = hInst;
         wc.hCursor       = ::LoadCursorW(nullptr, IDC_CROSS);
-        wc.lpszClassName = cls;
+        wc.lpszClassName = cls_name;
         ::RegisterClassExW(&wc);
     }
 
-    if (owner && ::IsWindow(owner)) ::ShowWindow(owner, SW_HIDE);
-    ::Sleep(80);
-
-    ::GetCursorPos(&st.cur_pt);
     HWND hwnd = ::CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-        cls, L"", WS_POPUP | WS_VISIBLE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        cls_name, L"",
+        WS_POPUP | WS_VISIBLE,
         st.vx, st.vy, st.vw, st.vh,
         nullptr, nullptr, hInst, &st
     );
     if (hwnd) {
-        ::SetLayeredWindowAttributes(hwnd, 0, 90, LWA_ALPHA);
-        // 明確設定虛擬桌面全範圍位置與大小，確保覆蓋第二台以上螢幕（含負座標）
         ::SetWindowPos(hwnd, HWND_TOPMOST, st.vx, st.vy, st.vw, st.vh, SWP_SHOWWINDOW);
         ::SetForegroundWindow(hwnd);
+        ::SetFocus(hwnd);
+
         MSG msg{};
         while (!st.done && ::GetMessageW(&msg, nullptr, 0, 0) > 0) {
             ::TranslateMessage(&msg);
@@ -187,7 +318,14 @@ bool RunOverlayPicker(HWND owner, PickerState& st) {
         }
     }
 
-    if (owner && ::IsWindow(owner)) {
+    if (st.snap_dc) {
+        if (st.snap_old) ::SelectObject(st.snap_dc, st.snap_old);
+        ::DeleteObject(st.snap_bmp);
+        ::DeleteDC(st.snap_dc);
+        st.snap_dc = nullptr;
+    }
+
+    if (was_visible) {
         ::ShowWindow(owner, SW_SHOW);
         ::SetForegroundWindow(owner);
     }
@@ -196,19 +334,21 @@ bool RunOverlayPicker(HWND owner, PickerState& st) {
 
 LRESULT CALLBACK HighlightWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = ::BeginPaint(hwnd, &ps);
-            RECT cli{};
-            ::GetClientRect(hwnd, &cli);
+            RECT rc{};
+            ::GetClientRect(hwnd, &rc);
             HBRUSH key_br = ::CreateSolidBrush(RGB(255, 0, 255));
-            ::FillRect(hdc, &cli, key_br);
+            ::FillRect(hdc, &rc, key_br);
             ::DeleteObject(key_br);
 
-            HPEN pen = ::CreatePen(PS_SOLID, 5, RGB(255, 40, 40));
+            HPEN pen = ::CreatePen(PS_SOLID, 4, rpa::theme::kStateError.ToColorRef());
             HGDIOBJ op = ::SelectObject(hdc, pen);
             HGDIOBJ ob = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
-            ::Rectangle(hdc, 2, 2, cli.right - 2, cli.bottom - 2);
+            ::Rectangle(hdc, rc.left + 2, rc.top + 2, rc.right - 2, rc.bottom - 2);
             ::SelectObject(hdc, ob);
             ::SelectObject(hdc, op);
             ::DeleteObject(pen);
@@ -216,7 +356,7 @@ LRESULT CALLBACK HighlightWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_TIMER:
-            ::KillTimer(hwnd, 1);
+            ::KillTimer(hwnd, wParam);
             ::DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -240,7 +380,8 @@ bool PickScreenRect(HWND owner, RECT& out_rect) {
     PickerState st{};
     st.rect_mode = true;
     if (!RunOverlayPicker(owner, st)) return false;
-    out_rect = NormalizeRect(st.start_pt, st.cur_pt);
+    bool sq = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    out_rect = NormalizeRect(st.start_pt, st.cur_pt, sq);
     return (out_rect.right - out_rect.left) > 0 && (out_rect.bottom - out_rect.top) > 0;
 }
 
@@ -313,7 +454,7 @@ bool SaveBgraToBmpFile(const std::string& path_utf8, const uint8_t* bgra, uint32
     BmpInfoHeader ih{};
     ih.biSize        = sizeof(BmpInfoHeader);
     ih.biWidth       = static_cast<int32_t>(w);
-    ih.biHeight      = -static_cast<int32_t>(h); /* Top-Down */
+    ih.biHeight      = -static_cast<int32_t>(h);
     ih.biPlanes      = 1;
     ih.biBitCount    = 32;
     ih.biCompression = BI_RGB;
@@ -381,14 +522,32 @@ void DrawBgraPreview(
     uint32_t       h,
     const RECT*    match_overlay_rect
 ) {
-    HBRUSH bg = ::CreateSolidBrush(RGB(32, 34, 38));
+    HBRUSH bg = ::CreateSolidBrush(rpa::theme::kBgInput.ToColorRef());
     ::FillRect(hdc, &dst_rect, bg);
     ::DeleteObject(bg);
 
-    if (!bgra || w == 0 || h == 0) return;
+    HPEN bd = ::CreatePen(PS_SOLID, 1, rpa::theme::kBorderDefault.ToColorRef());
+    HGDIOBJ op_bd = ::SelectObject(hdc, bd);
+    HGDIOBJ ob_bd = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
+    ::Rectangle(hdc, dst_rect.left, dst_rect.top, dst_rect.right, dst_rect.bottom);
+    ::SelectObject(hdc, ob_bd);
+    ::SelectObject(hdc, op_bd);
+    ::DeleteObject(bd);
 
-    int dw = dst_rect.right - dst_rect.left;
-    int dh = dst_rect.bottom - dst_rect.top;
+    if (!bgra || w == 0 || h == 0) {
+        HFONT f = rpa::theme::CreateScaledUiFont(96, 11.5f);
+        HGDIOBJ of = ::SelectObject(hdc, f);
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, rpa::theme::kTextDisabled.ToColorRef());
+        RECT tr = dst_rect;
+        ::DrawTextW(hdc, L"尚無預覽影像", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        ::SelectObject(hdc, of);
+        ::DeleteObject(f);
+        return;
+    }
+
+    int dw = (dst_rect.right - dst_rect.left) - 4;
+    int dh = (dst_rect.bottom - dst_rect.top) - 4;
     if (dw <= 0 || dh <= 0) return;
 
     double sx = static_cast<double>(dw) / static_cast<double>(w);
@@ -397,8 +556,8 @@ void DrawBgraPreview(
 
     int draw_w = static_cast<int>(w * scale);
     int draw_h = static_cast<int>(h * scale);
-    int off_x  = dst_rect.left + (dw - draw_w) / 2;
-    int off_y  = dst_rect.top  + (dh - draw_h) / 2;
+    int off_x  = dst_rect.left + 2 + (dw - draw_w) / 2;
+    int off_y  = dst_rect.top  + 2 + (dh - draw_h) / 2;
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -420,7 +579,7 @@ void DrawBgraPreview(
         int my1 = off_y + static_cast<int>(match_overlay_rect->top    * scale);
         int mx2 = off_x + static_cast<int>(match_overlay_rect->right  * scale);
         int my2 = off_y + static_cast<int>(match_overlay_rect->bottom * scale);
-        HPEN pen = ::CreatePen(PS_SOLID, 2, RGB(255, 50, 50));
+        HPEN pen = ::CreatePen(PS_SOLID, 2, rpa::theme::kStateError.ToColorRef());
         HGDIOBJ op = ::SelectObject(hdc, pen);
         HGDIOBJ ob = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
         ::Rectangle(hdc, mx1, my1, mx2, my2);

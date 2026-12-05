@@ -76,7 +76,7 @@ HWND WaitForDialog(DWORD tid, const wchar_t* cls_name) {
     while (std::chrono::steady_clock::now() < dl) {
         FindThreadWnd ctx{ cls_name, nullptr };
         ::EnumThreadWindows(tid, &EnumWndCb, reinterpret_cast<LPARAM>(&ctx));
-        if (ctx.hwnd && ::IsWindow(ctx.hwnd)) return ctx.hwnd;
+        if (ctx.hwnd && ::IsWindow(ctx.hwnd) && ::IsWindowVisible(ctx.hwnd)) return ctx.hwnd;
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     return nullptr;

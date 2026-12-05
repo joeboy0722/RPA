@@ -754,7 +754,8 @@ RPA/
 ├── common/                         # 內部純 C/C++ 輕量基礎設施（靜態庫，不對外暴露於 ABI）
 │   ├── json/                       # 自研極簡 UTF-8 JSON 解析/序列化器
 │   ├── archive/                    # 輕量單檔封裝/解包工具（支援模式二單檔匯出）
-│   └── os_utils/                   # Win32 UTF-8/UTF-16 轉換、安全 DLL 載入、路徑與事件工具
+│   ├── os_utils/                   # Win32 UTF-8/UTF-16 轉換、安全 DLL 載入、路徑與事件工具
+│   └── ui_theme/                   # Studio 與 Module UI DLL 共用的深色設計系統 Token 與繪製原語（僅供 UI 層建置期靜態連結）
 ├── engine/                         # 【Workflow Engine DLL】
 │   ├── include/
 │   └── src/                        # Manifest 索引、按需載入器、圖驗證、雙流排程器、Session 管理

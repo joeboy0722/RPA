@@ -1,25 +1,24 @@
 /*
  * core_image_match_ui.cpp — core.vision.template_match 功能模塊專屬 UI DLL (core.image_match.ui.dll)
- *
- * 提供：
- * 1. 框選擷取模板（螢幕框選並另存為 .bmp）與瀏覽既有模板 (.bmp) + 縮圖預覽。
- * 2. 框選搜尋區域 (ROI) 與重設為全圖搜尋。
- * 3. 手動調整 threshold、step、ROI 數值。
- * 4. 測試比對並於預覽區紅框標示匹配結果與相似度分數。
  */
 
 #include "rpa_module_ui_api.h"
 #include "rpa_module_api.h"
+#include "rpa_ui_kit.h"
 #include "rpa_ui_pickers.h"
 #include "rpa_json.h"
 #include "rpa_os_utils.h"
+#include "rpa_theme_tokens.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <commdlg.h>
+#pragma comment(lib, "comctl32.lib")
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +42,8 @@ enum {
     IDC_BTN_PICK_ROI    = 6010,
     IDC_BTN_FULL_ROI    = 6011,
     IDC_BTN_TEST_MATCH  = 6012,
-    IDC_STATIC_RESULT   = 6013
+    IDC_STATIC_RESULT   = 6013,
+    IDC_SLIDER_THRESH   = 6014
 };
 
 struct MatchDialogState {
@@ -55,50 +55,40 @@ struct MatchDialogState {
     int64_t                 roi_width  = 0;
     int64_t                 roi_height = 0;
     const RpaUiTestContext* test_ctx   = nullptr;
+    rpa::ui::DarkDialogTheme theme;
 
-    HWND                    hwnd       = nullptr;
-    HWND                    edit_tpl   = nullptr;
-    HWND                    edit_th    = nullptr;
-    HWND                    edit_step  = nullptr;
-    HWND                    edit_rx    = nullptr;
-    HWND                    edit_ry    = nullptr;
-    HWND                    edit_rw    = nullptr;
-    HWND                    edit_rh    = nullptr;
-    HWND                    lbl_result = nullptr;
-    HFONT                   font       = nullptr;
+    HWND hwnd        = nullptr;
+    HWND edit_tpl    = nullptr;
+    HWND edit_th     = nullptr;
+    HWND slider_th   = nullptr;
+    HWND edit_step   = nullptr;
+    HWND edit_rx     = nullptr;
+    HWND edit_ry     = nullptr;
+    HWND edit_rw     = nullptr;
+    HWND edit_rh     = nullptr;
+    HWND lbl_result  = nullptr;
 
-    std::vector<uint8_t>    tpl_bgra;
-    uint32_t                tpl_w = 0;
-    uint32_t                tpl_h = 0;
+    std::vector<uint8_t> tpl_bgra;
+    uint32_t             tpl_w = 0;
+    uint32_t             tpl_h = 0;
 
-    std::vector<uint8_t>    res_bgra;
-    uint32_t                res_w = 0;
-    uint32_t                res_h = 0;
-    bool                    has_match_box = false;
-    RECT                    match_box{};
+    std::vector<uint8_t> res_bgra;
+    uint32_t             res_w = 0;
+    uint32_t             res_h = 0;
+    bool                 has_match_box = false;
+    bool                 has_tested    = false;
+    double               last_score    = 0.0;
+    RECT                 match_box{};
 
-    bool                    closed    = false;
-    bool                    confirmed = false;
+    bool syncing_slider = false;
+    bool closed         = false;
+    bool confirmed      = false;
 };
-
-std::string GetTextUtf8(HWND ctrl) {
-    int len = ::GetWindowTextLengthW(ctrl);
-    if (len <= 0) return {};
-    std::wstring wbuf(static_cast<size_t>(len + 1), L'\0');
-    int got = ::GetWindowTextW(ctrl, wbuf.data(), len + 1);
-    wbuf.resize(static_cast<size_t>(got > 0 ? got : 0));
-    return rpa::WideToUtf8(wbuf);
-}
-
-void SetTextUtf8(HWND ctrl, const std::string& utf8) {
-    std::wstring w = rpa::Utf8ToWide(utf8);
-    ::SetWindowTextW(ctrl, w.c_str());
-}
 
 void ReloadTemplatePreview(MatchDialogState* st) {
     st->tpl_bgra.clear();
     st->tpl_w = st->tpl_h = 0;
-    std::string path = GetTextUtf8(st->edit_tpl);
+    std::string path = rpa::ui::GetCtrlTextUtf8(st->edit_tpl);
     if (!path.empty()) {
         rpa::ui::LoadBgraFromBmpFile(path, st->tpl_bgra, st->tpl_w, st->tpl_h);
     }
@@ -113,11 +103,11 @@ bool CaptureRegionToVector(const RECT& r, std::vector<uint8_t>& out_px, uint32_t
     if (!hScr) return false;
     HDC hMem = ::CreateCompatibleDC(hScr);
     BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HBITMAP hBmp = ::CreateDIBSection(hScr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
@@ -143,13 +133,9 @@ bool CaptureRegionToVector(const RECT& r, std::vector<uint8_t>& out_px, uint32_t
 }
 
 void RunMatchPreviewTest(MatchDialogState* st) {
-    if (!st->test_ctx || !st->test_ctx->module_dll_path || st->test_ctx->module_dll_path[0] == '\0') {
-        SetTextUtf8(st->lbl_result, "未提供功能模塊 DLL 路徑");
-        return;
-    }
     ReloadTemplatePreview(st);
     if (st->tpl_bgra.empty()) {
-        SetTextUtf8(st->lbl_result, "請先選取或框選有效的 BMP 模板圖片");
+        rpa::ui::SetCtrlTextUtf8(st->lbl_result, "請先選取或框選有效的 BMP 模板圖片");
         return;
     }
 
@@ -161,160 +147,242 @@ void RunMatchPreviewTest(MatchDialogState* st) {
     std::vector<uint8_t> scr_px;
     uint32_t scr_w = 0, scr_h = 0;
     if (!CaptureRegionToVector(scr_rc, scr_px, scr_w, scr_h)) {
-        SetTextUtf8(st->lbl_result, "目前桌面環境無法擷取測試來源圖");
-        return;
-    }
-
-    rpa::SafeLibrary lib;
-    std::string err;
-    if (!lib.Load(st->test_ctx->module_dll_path, &err)) {
-        SetTextUtf8(st->lbl_result, "載入失敗: " + err);
-        return;
-    }
-    auto qfn = lib.GetSymbol<PFN_RpaModule_QueryInterface>(RPA_MODULE_QUERY_INTERFACE_SYMBOL);
-    RpaModuleVTable vt{};
-    vt.struct_size = sizeof(RpaModuleVTable);
-    if (!qfn || qfn(RPA_ABI_VERSION_CURRENT, &vt) != RPA_OK) return;
-
-    RpaHostContext host{ sizeof(RpaHostContext), RPA_ABI_VERSION_CURRENT, nullptr, nullptr };
-    RpaModuleHandle mod = nullptr;
-    if (vt.module_init(&host, &mod) != RPA_OK) return;
-    RpaInstanceHandle inst = nullptr;
-    if (vt.instance_create(mod, &inst) != RPA_OK) {
-        vt.module_shutdown(mod);
+        rpa::ui::SetCtrlTextUtf8(st->lbl_result, "目前桌面環境無法擷取測試來源圖");
         return;
     }
 
     rpa::JsonValue cfg = rpa::JsonValue::MakeObject();
-    cfg.Set("template_path", GetTextUtf8(st->edit_tpl));
-    cfg.Set("threshold",  std::strtod(GetTextUtf8(st->edit_th).c_str(), nullptr));
-    cfg.Set("step",       static_cast<int64_t>(std::strtoll(GetTextUtf8(st->edit_step).c_str(), nullptr, 10)));
-    cfg.Set("roi_x",      static_cast<int64_t>(std::strtoll(GetTextUtf8(st->edit_rx).c_str(), nullptr, 10)));
-    cfg.Set("roi_y",      static_cast<int64_t>(std::strtoll(GetTextUtf8(st->edit_ry).c_str(), nullptr, 10)));
-    cfg.Set("roi_width",  static_cast<int64_t>(std::strtoll(GetTextUtf8(st->edit_rw).c_str(), nullptr, 10)));
-    cfg.Set("roi_height", static_cast<int64_t>(std::strtoll(GetTextUtf8(st->edit_rh).c_str(), nullptr, 10)));
-    std::string cfg_str = rpa::SerializeJson(cfg, false);
-    vt.instance_configure(inst, cfg_str.data(), cfg_str.size());
+    cfg.Set("template_path", rpa::ui::GetCtrlTextUtf8(st->edit_tpl));
+    cfg.Set("threshold",  std::strtod(rpa::ui::GetCtrlTextUtf8(st->edit_th).c_str(), nullptr));
+    cfg.Set("step",       static_cast<int64_t>(std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_step).c_str(), nullptr, 10)));
+    cfg.Set("roi_x",      static_cast<int64_t>(std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rx).c_str(), nullptr, 10)));
+    cfg.Set("roi_y",      static_cast<int64_t>(std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_ry).c_str(), nullptr, 10)));
+    cfg.Set("roi_width",  static_cast<int64_t>(std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rw).c_str(), nullptr, 10)));
+    cfg.Set("roi_height", static_cast<int64_t>(std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rh).c_str(), nullptr, 10)));
 
     RpaPortValue in_src{};
     in_src.port_id = "source_image";
     in_src.value.type_id = RPA_TYPE_IMAGE;
     in_src.value.data.as_image = { scr_w, scr_h, scr_w * 4, RPA_PIXEL_BGRA8, scr_px.data(), scr_px.size(), nullptr, nullptr, nullptr };
     RpaPortValueList in_list{ sizeof(RpaPortValueList), &in_src, 1, nullptr };
-    RpaPortValueList out_list{ sizeof(RpaPortValueList), nullptr, 0, nullptr };
-    RpaExecResult res{ sizeof(RpaExecResult), nullptr, { sizeof(RpaErrorInfo), 0, {}, {} } };
 
-    if (vt.instance_execute(inst, nullptr, &in_list, &out_list, &res) == RPA_OK && out_list.count >= 4) {
-        bool found = (out_list.items[0].value.data.as_bool != 0);
-        double score = out_list.items[3].value.data.as_float;
-        RpaRect mr = out_list.items[2].value.data.as_rect;
-        st->res_bgra = std::move(scr_px);
-        st->res_w    = scr_w;
-        st->res_h    = scr_h;
-        st->has_match_box = found;
-        st->match_box = RECT{ mr.x, mr.y, mr.x + mr.width, mr.y + mr.height };
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "%s (相似度: %.3f, 位置: %d,%d)",
-            found ? "比對成功" : "未達門檻", score, mr.x, mr.y);
-        SetTextUtf8(st->lbl_result, msg);
-        ::InvalidateRect(st->hwnd, nullptr, FALSE);
-    } else {
-        SetTextUtf8(st->lbl_result, std::string("測試失敗: ") + res.error_info.message);
+    std::string err;
+    bool ok = rpa::ui::QuickExecuteModule(st->test_ctx, rpa::SerializeJson(cfg, false), &in_list, err,
+        [&](const RpaPortValueList& outs, const RpaExecResult&) {
+            if (outs.count >= 4 && outs.items) {
+                bool found = (outs.items[0].value.data.as_bool != 0);
+                double score = outs.items[3].value.data.as_float;
+                RpaRect mr = outs.items[2].value.data.as_rect;
+                st->res_bgra = std::move(scr_px);
+                st->res_w    = scr_w;
+                st->res_h    = scr_h;
+                st->has_match_box = found;
+                st->has_tested    = true;
+                st->last_score    = score;
+                st->match_box = RECT{ mr.x, mr.y, mr.x + mr.width, mr.y + mr.height };
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "%s · 相似度 %.3f (%d,%d)",
+                    found ? "比對成功" : "未達門檻", score, mr.x, mr.y);
+                rpa::ui::SetCtrlTextUtf8(st->lbl_result, msg);
+                ::InvalidateRect(st->hwnd, nullptr, FALSE);
+            }
+        });
+    if (!ok) {
+        rpa::ui::SetCtrlTextUtf8(st->lbl_result, "測試失敗: " + err);
+    }
+}
+
+void DrawSimilarityMeter(HDC hdc, const MatchDialogState* st, RECT rc) {
+    HBRUSH bg = ::CreateSolidBrush(rpa::theme::kBgInput.ToColorRef());
+    ::FillRect(hdc, &rc, bg);
+    ::DeleteObject(bg);
+
+    int w = rc.right - rc.left;
+    double th = std::clamp(std::strtod(rpa::ui::GetCtrlTextUtf8(st->edit_th).c_str(), nullptr), 0.0, 1.0);
+
+    if (st->has_tested) {
+        int fill_w = static_cast<int>(std::clamp(st->last_score, 0.0, 1.0) * w);
+        COLORREF col = st->has_match_box ? rpa::theme::kStateSuccess.ToColorRef() : rpa::theme::kStateError.ToColorRef();
+        HBRUSH fbr = ::CreateSolidBrush(col);
+        RECT fr{ rc.left, rc.top + 2, rc.left + fill_w, rc.bottom - 2 };
+        ::FillRect(hdc, &fr, fbr);
+        ::DeleteObject(fbr);
     }
 
-    if (vt.release_outputs && (out_list.items || out_list.internal_ctx)) vt.release_outputs(inst, &out_list);
-    vt.instance_destroy(inst);
-    vt.module_shutdown(mod);
+    /* 門檻參考線 */
+    int tx = rc.left + static_cast<int>(th * w);
+    HPEN pen = ::CreatePen(PS_SOLID, 2, rpa::theme::kTextPrimary.ToColorRef());
+    HGDIOBJ op = ::SelectObject(hdc, pen);
+    ::MoveToEx(hdc, tx, rc.top, nullptr);
+    ::LineTo(hdc, tx, rc.bottom);
+    ::SelectObject(hdc, op);
+    ::DeleteObject(pen);
+}
+
+rpa::ui::ButtonVariant VariantForId(WORD id) {
+    if (id == IDOK || id == IDC_BTN_SNIP_TPL) return rpa::ui::ButtonVariant::Primary;
+    return rpa::ui::ButtonVariant::Secondary;
 }
 
 LRESULT CALLBACK MatchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<MatchDialogState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
         case WM_CREATE: {
+            INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES };
+            ::InitCommonControlsEx(&icc);
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
             st = static_cast<MatchDialogState*>(cs->lpCreateParams);
             ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
             st->hwnd = hwnd;
-            st->font = static_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT));
+            st->theme.Init(hwnd);
+            auto S = [&](int d) { return st->theme.S(d); };
 
-            HWND l1 = ::CreateWindowExW(0, L"STATIC", L"模板 (.bmp):", WS_CHILD | WS_VISIBLE, 16, 18, 82, 20, hwnd, nullptr, g_hInst, nullptr);
-            st->edit_tpl = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                100, 15, 220, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_TPL_PATH)), g_hInst, nullptr);
-            HWND btn_brw = ::CreateWindowExW(0, L"BUTTON", L"瀏覽...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                326, 14, 65, 26, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_BROWSE_TPL)), g_hInst, nullptr);
-            HWND btn_snip = ::CreateWindowExW(0, L"BUTTON", L"框選擷取模板...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                396, 14, 118, 26, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_SNIP_TPL)), g_hInst, nullptr);
+            /* 左欄 Card 1: 模板設定 */
+            ::CreateWindowExW(0, L"STATIC", L"模板 (.bmp):", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                S(28), S(90), S(78), S(24), hwnd, nullptr, g_hInst, nullptr);
+            st->edit_tpl = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(110), S(90), S(238), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_TPL_PATH)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"瀏覽…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(28), S(122), S(78), S(26), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_BROWSE_TPL)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"▭ 框選擷取模板…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(112), S(122), S(136), S(26), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_SNIP_TPL)), g_hInst, nullptr);
 
-            HWND l2 = ::CreateWindowExW(0, L"STATIC", L"門檻 (0~1):", WS_CHILD | WS_VISIBLE, 16, 52, 80, 20, hwnd, nullptr, g_hInst, nullptr);
-            st->edit_th = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                100, 49, 75, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_THRESHOLD)), g_hInst, nullptr);
-            HWND l3 = ::CreateWindowExW(0, L"STATIC", L"步長:", WS_CHILD | WS_VISIBLE, 186, 52, 42, 20, hwnd, nullptr, g_hInst, nullptr);
-            st->edit_step = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                232, 49, 55, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_STEP)), g_hInst, nullptr);
+            /* 左欄 Card 2: 比對門檻與步長 */
+            ::CreateWindowExW(0, L"STATIC", L"相似度門檻:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                S(28), S(238), S(82), S(24), hwnd, nullptr, g_hInst, nullptr);
+            st->slider_th = ::CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                S(110), S(238), S(118), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SLIDER_THRESH)), g_hInst, nullptr);
+            ::SendMessageW(st->slider_th, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            st->edit_th = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(232), S(238), S(52), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_THRESHOLD)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"STATIC", L"步長:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                S(290), S(238), S(36), S(24), hwnd, nullptr, g_hInst, nullptr);
+            st->edit_step = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(328), S(238), S(34), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_STEP)), g_hInst, nullptr);
 
-            HWND btn_roi = ::CreateWindowExW(0, L"BUTTON", L"框選搜尋區域...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                298, 48, 120, 26, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_PICK_ROI)), g_hInst, nullptr);
-            HWND btn_full = ::CreateWindowExW(0, L"BUTTON", L"全圖", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                424, 48, 90, 26, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_FULL_ROI)), g_hInst, nullptr);
+            /* 左欄 Card 3: ROI 搜尋區域 */
+            ::CreateWindowExW(0, L"BUTTON", L"▭ 框選搜尋區域…", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(28), S(304), S(148), S(26), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_PICK_ROI)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"重設為全圖", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(184), S(304), S(104), S(26), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_FULL_ROI)), g_hInst, nullptr);
 
-            HWND l4 = ::CreateWindowExW(0, L"STATIC", L"ROI (X/Y/W/H):", WS_CHILD | WS_VISIBLE, 16, 86, 95, 20, hwnd, nullptr, g_hInst, nullptr);
-            st->edit_rx = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                116, 83, 65, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_X)), g_hInst, nullptr);
-            st->edit_ry = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                186, 83, 65, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_Y)), g_hInst, nullptr);
-            st->edit_rw = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                256, 83, 65, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_W)), g_hInst, nullptr);
-            st->edit_rh = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                326, 83, 65, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_H)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"STATIC", L"ROI (X/Y/W/H):", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                S(28), S(338), S(96), S(24), hwnd, nullptr, g_hInst, nullptr);
+            st->edit_rx = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(126), S(338), S(54), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_X)), g_hInst, nullptr);
+            st->edit_ry = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(184), S(338), S(54), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_Y)), g_hInst, nullptr);
+            st->edit_rw = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(242), S(338), S(54), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_W)), g_hInst, nullptr);
+            st->edit_rh = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                S(300), S(338), S(54), S(24), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_EDIT_ROI_H)), g_hInst, nullptr);
 
-            HWND btn_test = ::CreateWindowExW(0, L"BUTTON", L"測試比對並預覽", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                16, 118, 130, 28, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_TEST_MATCH)), g_hInst, nullptr);
-            st->lbl_result = ::CreateWindowExW(0, L"STATIC", L"就緒", WS_CHILD | WS_VISIBLE,
-                156, 122, 358, 24, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_STATIC_RESULT)), g_hInst, nullptr);
+            /* 頁尾 */
+            st->lbl_result = ::CreateWindowExW(0, L"STATIC", L"就緒",
+                WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                S(16), S(402), S(360), S(26), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_STATIC_RESULT)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"▶ 測試比對 (F5)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(386), S(401), S(124), S(28), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_BTN_TEST_MATCH)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(518), S(401), S(68), S(28), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDCANCEL)), g_hInst, nullptr);
+            ::CreateWindowExW(0, L"BUTTON", L"確定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(592), S(401), S(74), S(28), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDOK)), g_hInst, nullptr);
 
-            HWND btn_ok = ::CreateWindowExW(0, L"BUTTON", L"確定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                340, 340, 82, 28, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDOK)), g_hInst, nullptr);
-            HWND btn_cancel = ::CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                432, 340, 82, 28, hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDCANCEL)), g_hInst, nullptr);
-
-            HWND ctrls[] = { l1, st->edit_tpl, btn_brw, btn_snip, l2, st->edit_th, l3, st->edit_step,
-                             btn_roi, btn_full, l4, st->edit_rx, st->edit_ry, st->edit_rw, st->edit_rh,
-                             btn_test, st->lbl_result, btn_ok, btn_cancel };
-            for (HWND c : ctrls) if (c) ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
+            st->theme.ApplyFontToChildren(hwnd);
+            HWND monos[] = { st->edit_th, st->edit_step, st->edit_rx, st->edit_ry, st->edit_rw, st->edit_rh };
+            for (HWND e : monos) ::SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(st->theme.FontMono()), TRUE);
 
             char th_buf[32];
             std::snprintf(th_buf, sizeof(th_buf), "%.2f", st->threshold);
-            SetTextUtf8(st->edit_tpl, st->template_path);
-            SetTextUtf8(st->edit_th, th_buf);
-            SetTextUtf8(st->edit_step, std::to_string(st->step));
-            SetTextUtf8(st->edit_rx, std::to_string(st->roi_x));
-            SetTextUtf8(st->edit_ry, std::to_string(st->roi_y));
-            SetTextUtf8(st->edit_rw, std::to_string(st->roi_width));
-            SetTextUtf8(st->edit_rh, std::to_string(st->roi_height));
+            rpa::ui::SetCtrlTextUtf8(st->edit_tpl, st->template_path);
+            rpa::ui::SetCtrlTextUtf8(st->edit_th, th_buf);
+            ::SendMessageW(st->slider_th, TBM_SETPOS, TRUE, static_cast<LPARAM>(std::clamp(static_cast<int>(st->threshold * 100.0 + 0.5), 0, 100)));
+            rpa::ui::SetCtrlTextUtf8(st->edit_step, std::to_string(st->step));
+            rpa::ui::SetCtrlTextUtf8(st->edit_rx, std::to_string(st->roi_x));
+            rpa::ui::SetCtrlTextUtf8(st->edit_ry, std::to_string(st->roi_y));
+            rpa::ui::SetCtrlTextUtf8(st->edit_rw, std::to_string(st->roi_width));
+            rpa::ui::SetCtrlTextUtf8(st->edit_rh, std::to_string(st->roi_height));
             ReloadTemplatePreview(st);
             return 0;
         }
+        case WM_HSCROLL:
+            if (st && reinterpret_cast<HWND>(lParam) == st->slider_th && !st->syncing_slider) {
+                LRESULT pos = ::SendMessageW(st->slider_th, TBM_GETPOS, 0, 0);
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(pos) / 100.0);
+                st->syncing_slider = true;
+                rpa::ui::SetCtrlTextUtf8(st->edit_th, buf);
+                st->syncing_slider = false;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = ::BeginPaint(hwnd, &ps);
             if (st) {
-                RECT tpl_rc{ 16, 154, 176, 326 };
-                rpa::ui::DrawBgraPreview(hdc, tpl_rc,
-                    st->tpl_bgra.empty() ? nullptr : st->tpl_bgra.data(),
-                    st->tpl_w, st->tpl_h);
+                RECT rc{};
+                ::GetClientRect(hwnd, &rc);
+                auto S = [&](int d) { return st->theme.S(d); };
+                st->theme.FillDialogBackground(hdc, rc);
+                st->theme.DrawHeader(hdc, rc.right, L"影像模板比對", L"core.vision.template_match · 在螢幕畫面尋找指定模板圖像");
 
-                RECT res_rc{ 186, 154, 514, 326 };
+                RECT c1{ S(16), S(64), S(372), S(202) };
+                st->theme.DrawCard(hdc, c1, L"模板圖片");
+                RECT tpl_rc{ S(258), S(122), S(358), S(190) };
+                rpa::ui::DrawBgraPreview(hdc, tpl_rc,
+                    st->tpl_bgra.empty() ? nullptr : st->tpl_bgra.data(), st->tpl_w, st->tpl_h);
+
+                RECT c2{ S(16), S(210), S(372), S(272) };
+                st->theme.DrawCard(hdc, c2, L"比對參數");
+
+                RECT c3{ S(16), S(280), S(372), S(376) };
+                st->theme.DrawCard(hdc, c3, L"搜尋區域 (ROI)");
+
+                RECT cr{ S(382), S(64), rc.right - S(16), S(376) };
+                st->theme.DrawCard(hdc, cr, L"比對結果預覽");
+                RECT res_rc{ S(394), S(94), rc.right - S(28), S(340) };
                 rpa::ui::DrawBgraPreview(hdc, res_rc,
-                    st->res_bgra.empty() ? nullptr : st->res_bgra.data(),
-                    st->res_w, st->res_h,
+                    st->res_bgra.empty() ? nullptr : st->res_bgra.data(), st->res_w, st->res_h,
                     st->has_match_box ? &st->match_box : nullptr);
+
+                RECT meter_rc{ S(394), S(348), rc.right - S(28), S(364) };
+                DrawSimilarityMeter(hdc, st, meter_rc);
+
+                st->theme.DrawFooter(hdc, rc.right, rc.bottom, 48);
             }
             ::EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLORDLG:
+            if (st) return st->theme.HandleCtlColor(msg, reinterpret_cast<HDC>(wParam));
+            break;
+        case WM_DRAWITEM:
+            if (st) {
+                auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+                if (dis && dis->CtlType == ODT_BUTTON) {
+                    st->theme.DrawButton(dis, VariantForId(static_cast<WORD>(dis->CtlID)));
+                    return TRUE;
+                }
+            }
+            break;
         case WM_COMMAND: {
             if (!st) break;
             WORD id = LOWORD(wParam);
+            if (id == IDC_EDIT_THRESHOLD && HIWORD(wParam) == EN_CHANGE && !st->syncing_slider) {
+                double th = std::clamp(std::strtod(rpa::ui::GetCtrlTextUtf8(st->edit_th).c_str(), nullptr), 0.0, 1.0);
+                st->syncing_slider = true;
+                ::SendMessageW(st->slider_th, TBM_SETPOS, TRUE, static_cast<LPARAM>(th * 100.0 + 0.5));
+                st->syncing_slider = false;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (id == IDC_BTN_BROWSE_TPL) {
                 wchar_t buf[MAX_PATH]{};
                 OPENFILENAMEW ofn{};
@@ -325,7 +393,7 @@ LRESULT CALLBACK MatchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ofn.nMaxFile    = MAX_PATH;
                 ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
                 if (::GetOpenFileNameW(&ofn)) {
-                    SetTextUtf8(st->edit_tpl, rpa::WideToUtf8(buf));
+                    rpa::ui::SetCtrlTextUtf8(st->edit_tpl, rpa::WideToUtf8(buf));
                     ReloadTemplatePreview(st);
                 }
                 return 0;
@@ -348,7 +416,7 @@ LRESULT CALLBACK MatchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         if (::GetSaveFileNameW(&ofn)) {
                             std::string p = rpa::WideToUtf8(save_buf);
                             if (rpa::ui::SaveBgraToBmpFile(p, px.data(), w, h, w * 4)) {
-                                SetTextUtf8(st->edit_tpl, p);
+                                rpa::ui::SetCtrlTextUtf8(st->edit_tpl, p);
                                 ReloadTemplatePreview(st);
                             }
                         }
@@ -359,18 +427,18 @@ LRESULT CALLBACK MatchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (id == IDC_BTN_PICK_ROI) {
                 RECT r{};
                 if (rpa::ui::PickScreenRect(hwnd, r)) {
-                    SetTextUtf8(st->edit_rx, std::to_string(r.left));
-                    SetTextUtf8(st->edit_ry, std::to_string(r.top));
-                    SetTextUtf8(st->edit_rw, std::to_string(r.right - r.left));
-                    SetTextUtf8(st->edit_rh, std::to_string(r.bottom - r.top));
+                    rpa::ui::SetCtrlTextUtf8(st->edit_rx, std::to_string(r.left));
+                    rpa::ui::SetCtrlTextUtf8(st->edit_ry, std::to_string(r.top));
+                    rpa::ui::SetCtrlTextUtf8(st->edit_rw, std::to_string(r.right - r.left));
+                    rpa::ui::SetCtrlTextUtf8(st->edit_rh, std::to_string(r.bottom - r.top));
                 }
                 return 0;
             }
             if (id == IDC_BTN_FULL_ROI) {
-                SetTextUtf8(st->edit_rx, "0");
-                SetTextUtf8(st->edit_ry, "0");
-                SetTextUtf8(st->edit_rw, "0");
-                SetTextUtf8(st->edit_rh, "0");
+                rpa::ui::SetCtrlTextUtf8(st->edit_rx, "0");
+                rpa::ui::SetCtrlTextUtf8(st->edit_ry, "0");
+                rpa::ui::SetCtrlTextUtf8(st->edit_rw, "0");
+                rpa::ui::SetCtrlTextUtf8(st->edit_rh, "0");
                 return 0;
             }
             if (id == IDC_BTN_TEST_MATCH) {
@@ -378,19 +446,19 @@ LRESULT CALLBACK MatchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             if (id == IDOK) {
-                double th = std::strtod(GetTextUtf8(st->edit_th).c_str(), nullptr);
-                int64_t sp = std::strtoll(GetTextUtf8(st->edit_step).c_str(), nullptr, 10);
+                double th = std::strtod(rpa::ui::GetCtrlTextUtf8(st->edit_th).c_str(), nullptr);
+                int64_t sp = std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_step).c_str(), nullptr, 10);
                 if (th < 0.0 || th > 1.0 || sp < 1 || sp > 16) {
-                    SetTextUtf8(st->lbl_result, "門檻須為 0.0~1.0，步長須為 1~16");
+                    rpa::ui::SetCtrlTextUtf8(st->lbl_result, "門檻須為 0.0~1.0，步長須為 1~16");
                     return 0;
                 }
-                st->template_path = GetTextUtf8(st->edit_tpl);
+                st->template_path = rpa::ui::GetCtrlTextUtf8(st->edit_tpl);
                 st->threshold     = th;
                 st->step          = sp;
-                st->roi_x         = std::strtoll(GetTextUtf8(st->edit_rx).c_str(), nullptr, 10);
-                st->roi_y         = std::strtoll(GetTextUtf8(st->edit_ry).c_str(), nullptr, 10);
-                st->roi_width     = std::strtoll(GetTextUtf8(st->edit_rw).c_str(), nullptr, 10);
-                st->roi_height    = std::strtoll(GetTextUtf8(st->edit_rh).c_str(), nullptr, 10);
+                st->roi_x         = std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rx).c_str(), nullptr, 10);
+                st->roi_y         = std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_ry).c_str(), nullptr, 10);
+                st->roi_width     = std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rw).c_str(), nullptr, 10);
+                st->roi_height    = std::strtoll(rpa::ui::GetCtrlTextUtf8(st->edit_rh).c_str(), nullptr, 10);
                 st->confirmed     = true;
                 st->closed        = true;
                 ::DestroyWindow(hwnd);
@@ -452,7 +520,6 @@ RpaStatus RPA_CALL MatchUi_OpenConfigDialog(
             wc.lpfnWndProc   = &MatchDlgProc;
             wc.hInstance     = g_hInst;
             wc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
             wc.lpszClassName = cls_name;
             if (!::RegisterClassExW(&wc)) return RPA_ERR_INTERNAL;
         }
@@ -460,26 +527,19 @@ RpaStatus RPA_CALL MatchUi_OpenConfigDialog(
         HWND parent = static_cast<HWND>(parent_hwnd);
         if (parent && !::IsWindow(parent)) parent = nullptr;
 
+        UINT dpi = rpa::theme::GetWindowDpi(parent);
+        int win_w = rpa::theme::ScaleDip(696, dpi);
+        int win_h = rpa::theme::ScaleDip(482, dpi);
+
         HWND hwnd = ::CreateWindowExW(
             WS_EX_DLGMODALFRAME, cls_name, L"設定 - 影像模板比對 (core.vision.template_match)",
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 546, 422,
+            CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
             parent, nullptr, g_hInst, &state
         );
         if (!hwnd) return RPA_ERR_INTERNAL;
 
-        if (parent) ::EnableWindow(parent, FALSE);
-        MSG msg{};
-        while (!state.closed && ::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (!::IsDialogMessageW(hwnd, &msg)) {
-                ::TranslateMessage(&msg);
-                ::DispatchMessageW(&msg);
-            }
-        }
-        if (parent) {
-            ::EnableWindow(parent, TRUE);
-            ::SetForegroundWindow(parent);
-        }
+        rpa::ui::RunModalMessageLoop(hwnd, parent, state.closed, IDC_BTN_TEST_MATCH);
 
         if (on_result) {
             if (state.confirmed) {

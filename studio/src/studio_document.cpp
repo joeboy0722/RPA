@@ -2,12 +2,33 @@
 #include "rpa_json.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace rpa::studio {
 namespace {
 
-bool AreSpecsTypeCompatible(const PortSpec& out_p, const PortSpec& in_p) {
+const char* DataTypeToWorkflowTypeName(uint32_t dt) {
+    switch (dt) {
+        case RPA_TYPE_BOOL:          return "Bool";
+        case RPA_TYPE_INT64:         return "Int64";
+        case RPA_TYPE_FLOAT64:       return "Float64";
+        case RPA_TYPE_STRING:        return "String";
+        case RPA_TYPE_BYTES:         return "Bytes";
+        case RPA_TYPE_POINT:         return "Point";
+        case RPA_TYPE_RECT:          return "Rect";
+        case RPA_TYPE_IMAGE:         return "Image";
+        case RPA_TYPE_WINDOW_HANDLE: return "WindowHandle";
+        case RPA_TYPE_LIST:          return "List";
+        case RPA_TYPE_MAP:           return "Map";
+        case RPA_TYPE_CUSTOM:        return "Custom";
+        default:                     return "Any";
+    }
+}
+
+} /* namespace */
+
+bool StudioDocument::ArePortsTypeCompatible(const PortSpec& out_p, const PortSpec& in_p) {
     if (out_p.data_type == RPA_TYPE_ANY || in_p.data_type == RPA_TYPE_ANY) {
         return true;
     }
@@ -29,18 +50,18 @@ bool AreSpecsTypeCompatible(const PortSpec& out_p, const PortSpec& in_p) {
     return true;
 }
 
-} /* namespace */
-
 void StudioDocument::Clear() {
     workflow_name = "未命名工作流";
     variables.clear();
     nodes.clear();
     flow_edges.clear();
     data_edges.clear();
+    notes.clear();
     pan_x = 0.0f;
     pan_y = 0.0f;
     zoom  = 1.0f;
     next_node_seq_ = 1;
+    next_note_seq_ = 1;
 }
 
 std::string StudioDocument::AddNode(const NodeSpec& spec, float x, float y) {
@@ -66,14 +87,7 @@ bool StudioDocument::RemoveNode(const std::string& node_id) {
     });
     if (it == nodes.end()) return false;
     nodes.erase(it);
-
-    flow_edges.erase(std::remove_if(flow_edges.begin(), flow_edges.end(), [&](const DocFlowEdge& e) {
-        return e.from_node == node_id || e.to_node == node_id;
-    }), flow_edges.end());
-
-    data_edges.erase(std::remove_if(data_edges.begin(), data_edges.end(), [&](const DocDataEdge& e) {
-        return e.from_node == node_id || e.to_node == node_id;
-    }), data_edges.end());
+    DisconnectNode(node_id);
     return true;
 }
 
@@ -87,6 +101,48 @@ DocNode* StudioDocument::FindNode(const std::string& node_id) {
 const DocNode* StudioDocument::FindNode(const std::string& node_id) const {
     for (const auto& n : nodes) {
         if (n.node_id == node_id) return &n;
+    }
+    return nullptr;
+}
+
+std::string StudioDocument::AddNote(const std::string& title, float x, float y, float w, float h, int color_index) {
+    DocNote note;
+    while (true) {
+        std::string cand = "note_" + std::to_string(next_note_seq_++);
+        if (!FindNote(cand)) {
+            note.note_id = std::move(cand);
+            break;
+        }
+    }
+    note.title       = title.empty() ? "備註" : title;
+    note.x           = x;
+    note.y           = y;
+    note.width       = w;
+    note.height      = h;
+    note.color_index = color_index;
+    notes.push_back(note);
+    return note.note_id;
+}
+
+bool StudioDocument::RemoveNote(const std::string& note_id) {
+    auto it = std::find_if(notes.begin(), notes.end(), [&](const DocNote& n) {
+        return n.note_id == note_id;
+    });
+    if (it == notes.end()) return false;
+    notes.erase(it);
+    return true;
+}
+
+DocNote* StudioDocument::FindNote(const std::string& note_id) {
+    for (auto& n : notes) {
+        if (n.note_id == note_id) return &n;
+    }
+    return nullptr;
+}
+
+const DocNote* StudioDocument::FindNote(const std::string& note_id) const {
+    for (const auto& n : notes) {
+        if (n.note_id == note_id) return &n;
     }
     return nullptr;
 }
@@ -121,6 +177,17 @@ bool StudioDocument::IsInputPortConnected(const std::string& node_id, const std:
 bool StudioDocument::IsOutputPortConnected(const std::string& node_id, const std::string& port_id) const {
     for (const auto& e : data_edges) {
         if (e.from_node == node_id && e.from_port == port_id) return true;
+    }
+    return false;
+}
+
+bool StudioDocument::IsExecPortConnected(const std::string& node_id, const std::string& exec_port_id, bool is_output) const {
+    for (const auto& e : flow_edges) {
+        if (is_output) {
+            if (e.from_node == node_id && e.from_exec_port == exec_port_id) return true;
+        } else {
+            if (e.to_node == node_id && e.to_exec_port == exec_port_id) return true;
+        }
     }
     return false;
 }
@@ -208,7 +275,11 @@ bool StudioDocument::HasDataCycleIfAdded(const DocDataEdge& candidate) const {
     }
     std::vector<std::vector<size_t>> deps(nodes.size());
     for (const auto& e : data_edges) {
-        deps[id_to_idx[e.to_node]].push_back(id_to_idx[e.from_node]);
+        auto it_to = id_to_idx.find(e.to_node);
+        auto it_fr = id_to_idx.find(e.from_node);
+        if (it_to != id_to_idx.end() && it_fr != id_to_idx.end()) {
+            deps[it_to->second].push_back(it_fr->second);
+        }
     }
     deps[id_to_idx[candidate.to_node]].push_back(id_to_idx[candidate.from_node]);
 
@@ -258,7 +329,7 @@ bool StudioDocument::TryAddDataEdge(
         if (out_err) *out_err = "找不到指定的資料端口";
         return false;
     }
-    if (!AreSpecsTypeCompatible(*out_p, *in_p)) {
+    if (!ArePortsTypeCompatible(*out_p, *in_p)) {
         if (out_err) *out_err = "資料型態不相容（禁止隱式轉型）";
         return false;
     }
@@ -275,6 +346,314 @@ bool StudioDocument::TryAddDataEdge(
     }), data_edges.end());
 
     data_edges.push_back(std::move(cand));
+    return true;
+}
+
+bool StudioDocument::RemoveFlowEdge(
+    const std::string& from_node, const std::string& from_exec_port,
+    const std::string& to_node,   const std::string& to_exec_port
+) {
+    size_t before = flow_edges.size();
+    flow_edges.erase(std::remove_if(flow_edges.begin(), flow_edges.end(), [&](const DocFlowEdge& e) {
+        return e.from_node == from_node && e.from_exec_port == from_exec_port &&
+               e.to_node == to_node && e.to_exec_port == to_exec_port;
+    }), flow_edges.end());
+    return flow_edges.size() != before;
+}
+
+bool StudioDocument::RemoveDataEdge(
+    const std::string& from_node, const std::string& from_port,
+    const std::string& to_node,   const std::string& to_port
+) {
+    size_t before = data_edges.size();
+    data_edges.erase(std::remove_if(data_edges.begin(), data_edges.end(), [&](const DocDataEdge& e) {
+        return e.from_node == from_node && e.from_port == from_port &&
+               e.to_node == to_node && e.to_port == to_port;
+    }), data_edges.end());
+    return data_edges.size() != before;
+}
+
+size_t StudioDocument::DisconnectPort(const std::string& node_id, const std::string& port_id, bool is_exec, bool is_output) {
+    size_t removed = 0;
+    if (is_exec) {
+        size_t before = flow_edges.size();
+        flow_edges.erase(std::remove_if(flow_edges.begin(), flow_edges.end(), [&](const DocFlowEdge& e) {
+            return is_output
+                ? (e.from_node == node_id && e.from_exec_port == port_id)
+                : (e.to_node == node_id && e.to_exec_port == port_id);
+        }), flow_edges.end());
+        removed = before - flow_edges.size();
+    } else {
+        size_t before = data_edges.size();
+        data_edges.erase(std::remove_if(data_edges.begin(), data_edges.end(), [&](const DocDataEdge& e) {
+            return is_output
+                ? (e.from_node == node_id && e.from_port == port_id)
+                : (e.to_node == node_id && e.to_port == port_id);
+        }), data_edges.end());
+        removed = before - data_edges.size();
+    }
+    return removed;
+}
+
+size_t StudioDocument::DisconnectNode(const std::string& node_id) {
+    size_t before = flow_edges.size() + data_edges.size();
+    flow_edges.erase(std::remove_if(flow_edges.begin(), flow_edges.end(), [&](const DocFlowEdge& e) {
+        return e.from_node == node_id || e.to_node == node_id;
+    }), flow_edges.end());
+    data_edges.erase(std::remove_if(data_edges.begin(), data_edges.end(), [&](const DocDataEdge& e) {
+        return e.from_node == node_id || e.to_node == node_id;
+    }), data_edges.end());
+    return before - (flow_edges.size() + data_edges.size());
+}
+
+std::string StudioDocument::GetInputDefaultDisplayValue(const std::string& node_id, const std::string& port_id) const {
+    const DocNode* n = FindNode(node_id);
+    if (!n || n->input_defaults_json.empty()) return {};
+    rpa::JsonValue defs;
+    rpa::JsonError jerr;
+    if (!rpa::ParseJson(n->input_defaults_json, defs, jerr) || !defs.IsObject()) return {};
+    const auto* entry = defs.Find(port_id);
+    if (!entry || !entry->IsObject()) return {};
+    const auto* val = entry->Find("value");
+    if (!val) return {};
+    if (val->IsString()) return val->AsString();
+    if (val->IsBool()) return val->AsBool() ? "true" : "false";
+    if (val->IsInt64()) return std::to_string(val->AsInt64());
+    if (val->IsDouble()) return rpa::SerializeJson(*val, false);
+    return rpa::SerializeJson(*val, false);
+}
+
+bool StudioDocument::SetInputDefaultValue(const std::string& node_id, const PortSpec& port, const std::string& raw_value_utf8) {
+    DocNode* n = FindNode(node_id);
+    if (!n) return false;
+    rpa::JsonValue defs = rpa::JsonValue::MakeObject();
+    if (!n->input_defaults_json.empty()) {
+        rpa::JsonError jerr;
+        rpa::JsonValue parsed;
+        if (rpa::ParseJson(n->input_defaults_json, parsed, jerr) && parsed.IsObject()) {
+            defs = std::move(parsed);
+        }
+    }
+
+    rpa::JsonValue val;
+    switch (port.data_type) {
+        case RPA_TYPE_BOOL:
+            val = rpa::JsonValue(raw_value_utf8 == "true" || raw_value_utf8 == "1");
+            break;
+        case RPA_TYPE_INT64:
+        case RPA_TYPE_WINDOW_HANDLE:
+            val = rpa::JsonValue(static_cast<int64_t>(std::strtoll(raw_value_utf8.c_str(), nullptr, 10)));
+            break;
+        case RPA_TYPE_FLOAT64:
+            val = rpa::JsonValue(std::strtod(raw_value_utf8.c_str(), nullptr));
+            break;
+        case RPA_TYPE_POINT:
+        case RPA_TYPE_RECT:
+        case RPA_TYPE_LIST:
+        case RPA_TYPE_MAP: {
+            rpa::JsonValue p;
+            rpa::JsonError jerr;
+            if (rpa::ParseJson(raw_value_utf8, p, jerr)) {
+                val = std::move(p);
+            } else {
+                return false;
+            }
+            break;
+        }
+        default:
+            val = rpa::JsonValue(raw_value_utf8);
+            break;
+    }
+
+    rpa::JsonValue entry = rpa::JsonValue::MakeObject();
+    entry.Set("type", DataTypeToWorkflowTypeName(port.data_type));
+    entry.Set("value", std::move(val));
+    defs.Set(port.port_id, std::move(entry));
+    n->input_defaults_json = rpa::SerializeJson(defs, false);
+    return true;
+}
+
+void StudioDocument::ClearInputDefaultValue(const std::string& node_id, const std::string& port_id) {
+    DocNode* n = FindNode(node_id);
+    if (!n || n->input_defaults_json.empty()) return;
+    rpa::JsonValue defs;
+    rpa::JsonError jerr;
+    if (!rpa::ParseJson(n->input_defaults_json, defs, jerr) || !defs.IsObject()) return;
+    auto& obj = defs.AsObject();
+    obj.erase(std::remove_if(obj.begin(), obj.end(), [&](const auto& kv) {
+        return kv.first == port_id;
+    }), obj.end());
+    n->input_defaults_json = rpa::SerializeJson(defs, false);
+}
+
+std::string StudioDocument::SerializeSelectionFragment(
+    const std::set<std::string>& node_ids,
+    const std::set<std::string>& note_ids
+) const {
+    rpa::JsonValue root = rpa::JsonValue::MakeObject();
+    root.Set("rpa_fragment", true);
+
+    rpa::JsonValue jnodes = rpa::JsonValue::MakeArray();
+    for (const auto& n : nodes) {
+        if (!node_ids.count(n.node_id)) continue;
+        rpa::JsonValue item = rpa::JsonValue::MakeObject();
+        item.Set("node_id", n.node_id);
+        item.Set("module_id", n.module_id);
+        item.Set("module_version", n.module_version);
+        item.Set("config_json", n.config_json);
+        item.Set("input_defaults_json", n.input_defaults_json);
+        item.Set("x", static_cast<double>(n.x));
+        item.Set("y", static_cast<double>(n.y));
+        rpa::JsonValue vin = rpa::JsonValue::MakeArray();
+        for (const auto& p : n.visible_optional_inputs) vin.PushBack(p);
+        item.Set("visible_optional_inputs", std::move(vin));
+        rpa::JsonValue vout = rpa::JsonValue::MakeArray();
+        for (const auto& p : n.visible_optional_outputs) vout.PushBack(p);
+        item.Set("visible_optional_outputs", std::move(vout));
+        jnodes.PushBack(std::move(item));
+    }
+    root.Set("nodes", std::move(jnodes));
+
+    rpa::JsonValue fedges = rpa::JsonValue::MakeArray();
+    for (const auto& e : flow_edges) {
+        if (node_ids.count(e.from_node) && node_ids.count(e.to_node)) {
+            rpa::JsonValue item = rpa::JsonValue::MakeObject();
+            item.Set("from_node", e.from_node);
+            item.Set("from_exec_port", e.from_exec_port);
+            item.Set("to_node", e.to_node);
+            item.Set("to_exec_port", e.to_exec_port);
+            fedges.PushBack(std::move(item));
+        }
+    }
+    root.Set("flow_edges", std::move(fedges));
+
+    rpa::JsonValue dedges = rpa::JsonValue::MakeArray();
+    for (const auto& e : data_edges) {
+        if (node_ids.count(e.from_node) && node_ids.count(e.to_node)) {
+            rpa::JsonValue item = rpa::JsonValue::MakeObject();
+            item.Set("from_node", e.from_node);
+            item.Set("from_port", e.from_port);
+            item.Set("to_node", e.to_node);
+            item.Set("to_port", e.to_port);
+            dedges.PushBack(std::move(item));
+        }
+    }
+    root.Set("data_edges", std::move(dedges));
+
+    rpa::JsonValue jnotes = rpa::JsonValue::MakeArray();
+    for (const auto& nt : notes) {
+        if (!note_ids.count(nt.note_id)) continue;
+        rpa::JsonValue item = rpa::JsonValue::MakeObject();
+        item.Set("title", nt.title);
+        item.Set("text", nt.text);
+        item.Set("x", static_cast<double>(nt.x));
+        item.Set("y", static_cast<double>(nt.y));
+        item.Set("width", static_cast<double>(nt.width));
+        item.Set("height", static_cast<double>(nt.height));
+        item.Set("color_index", static_cast<int64_t>(nt.color_index));
+        jnotes.PushBack(std::move(item));
+    }
+    root.Set("notes", std::move(jnotes));
+
+    return rpa::SerializeJson(root, false);
+}
+
+bool StudioDocument::PasteFragment(
+    const std::string& fragment_json,
+    const NodeCatalog& catalog,
+    float offset_x,
+    float offset_y,
+    std::set<std::string>* out_new_node_ids,
+    std::set<std::string>* out_new_note_ids
+) {
+    rpa::JsonValue root;
+    rpa::JsonError jerr;
+    if (!rpa::ParseJson(fragment_json, root, jerr) || !root.IsObject()) return false;
+    const auto* tag = root.Find("rpa_fragment");
+    if (!tag || !tag->IsBool() || !tag->AsBool()) return false;
+
+    std::unordered_map<std::string, std::string> id_map;
+    if (out_new_node_ids) out_new_node_ids->clear();
+    if (out_new_note_ids) out_new_note_ids->clear();
+
+    if (const auto* jnodes = root.Find("nodes"); jnodes && jnodes->IsArray()) {
+        for (const auto& item : jnodes->AsArray()) {
+            const auto* mid_v = item.Find("module_id");
+            const auto* old_v = item.Find("node_id");
+            if (!mid_v || !mid_v->IsString()) continue;
+            const NodeSpec* sp = catalog.Find(mid_v->AsString());
+            if (!sp) continue;
+
+            float nx = 100.0f, ny = 100.0f;
+            if (const auto* v = item.Find("x"); v && v->IsNumber()) nx = static_cast<float>(v->AsDouble());
+            if (const auto* v = item.Find("y"); v && v->IsNumber()) ny = static_cast<float>(v->AsDouble());
+
+            std::string new_id = AddNode(*sp, nx + offset_x, ny + offset_y);
+            if (old_v && old_v->IsString()) {
+                id_map[old_v->AsString()] = new_id;
+            }
+            if (DocNode* dn = FindNode(new_id)) {
+                if (const auto* v = item.Find("config_json"); v && v->IsString()) dn->config_json = v->AsString();
+                if (const auto* v = item.Find("input_defaults_json"); v && v->IsString()) dn->input_defaults_json = v->AsString();
+                if (const auto* arr = item.Find("visible_optional_inputs"); arr && arr->IsArray()) {
+                    for (const auto& p : arr->AsArray()) if (p.IsString()) dn->visible_optional_inputs.insert(p.AsString());
+                }
+                if (const auto* arr = item.Find("visible_optional_outputs"); arr && arr->IsArray()) {
+                    for (const auto& p : arr->AsArray()) if (p.IsString()) dn->visible_optional_outputs.insert(p.AsString());
+                }
+            }
+            if (out_new_node_ids) out_new_node_ids->insert(new_id);
+        }
+    }
+
+    if (const auto* fedges = root.Find("flow_edges"); fedges && fedges->IsArray()) {
+        for (const auto& e : fedges->AsArray()) {
+            const auto* fn = e.Find("from_node");
+            const auto* fp = e.Find("from_exec_port");
+            const auto* tn = e.Find("to_node");
+            const auto* tp = e.Find("to_exec_port");
+            if (!fn || !fp || !tn || !tp) continue;
+            auto it_f = id_map.find(fn->AsString());
+            auto it_t = id_map.find(tn->AsString());
+            if (it_f != id_map.end() && it_t != id_map.end()) {
+                TryAddFlowEdge(catalog, it_f->second, fp->AsString(), it_t->second, tp->AsString());
+            }
+        }
+    }
+
+    if (const auto* dedges = root.Find("data_edges"); dedges && dedges->IsArray()) {
+        for (const auto& e : dedges->AsArray()) {
+            const auto* fn = e.Find("from_node");
+            const auto* fp = e.Find("from_port");
+            const auto* tn = e.Find("to_node");
+            const auto* tp = e.Find("to_port");
+            if (!fn || !fp || !tn || !tp) continue;
+            auto it_f = id_map.find(fn->AsString());
+            auto it_t = id_map.find(tn->AsString());
+            if (it_f != id_map.end() && it_t != id_map.end()) {
+                TryAddDataEdge(catalog, it_f->second, fp->AsString(), it_t->second, tp->AsString());
+            }
+        }
+    }
+
+    if (const auto* jnotes = root.Find("notes"); jnotes && jnotes->IsArray()) {
+        for (const auto& item : jnotes->AsArray()) {
+            std::string title = "備註", text;
+            float nx = 100.0f, ny = 100.0f, nw = 260.0f, nh = 140.0f;
+            int col = 0;
+            if (const auto* v = item.Find("title"); v && v->IsString()) title = v->AsString();
+            if (const auto* v = item.Find("text"); v && v->IsString()) text = v->AsString();
+            if (const auto* v = item.Find("x"); v && v->IsNumber()) nx = static_cast<float>(v->AsDouble());
+            if (const auto* v = item.Find("y"); v && v->IsNumber()) ny = static_cast<float>(v->AsDouble());
+            if (const auto* v = item.Find("width"); v && v->IsNumber()) nw = static_cast<float>(v->AsDouble());
+            if (const auto* v = item.Find("height"); v && v->IsNumber()) nh = static_cast<float>(v->AsDouble());
+            if (const auto* v = item.Find("color_index"); v && v->IsInt64()) col = static_cast<int>(v->AsInt64());
+            std::string nid = AddNote(title, nx + offset_x, ny + offset_y, nw, nh, col);
+            if (DocNote* nt = FindNote(nid)) nt->text = text;
+            if (out_new_note_ids) out_new_note_ids->insert(nid);
+        }
+    }
+
     return true;
 }
 
@@ -371,6 +750,24 @@ std::string StudioDocument::SerializeToJson(bool include_editor_layout) const {
             lnodes.Set(n.node_id, std::move(ln));
         }
         layout.Set("nodes", std::move(lnodes));
+
+        if (!notes.empty()) {
+            rpa::JsonValue lnotes = rpa::JsonValue::MakeArray();
+            for (const auto& nt : notes) {
+                rpa::JsonValue jn = rpa::JsonValue::MakeObject();
+                jn.Set("note_id", nt.note_id);
+                jn.Set("title", nt.title);
+                jn.Set("text", nt.text);
+                jn.Set("x", static_cast<double>(nt.x));
+                jn.Set("y", static_cast<double>(nt.y));
+                jn.Set("width", static_cast<double>(nt.width));
+                jn.Set("height", static_cast<double>(nt.height));
+                jn.Set("color_index", static_cast<int64_t>(nt.color_index));
+                lnotes.PushBack(std::move(jn));
+            }
+            layout.Set("notes", std::move(lnotes));
+        }
+
         root.Set("editor_layout", std::move(layout));
     }
 
@@ -464,6 +861,24 @@ bool StudioDocument::LoadFromJson(const std::string& json_utf8, const NodeCatalo
                         if (item.IsString()) dn->visible_optional_outputs.insert(item.AsString());
                     }
                 }
+            }
+        }
+        if (const auto* lnotes = layout->Find("notes"); lnotes && lnotes->IsArray()) {
+            for (const auto& item : lnotes->AsArray()) {
+                if (!item.IsObject()) continue;
+                DocNote nt;
+                if (const auto* v = item.Find("note_id");     v && v->IsString()) nt.note_id     = v->AsString();
+                if (const auto* v = item.Find("title");       v && v->IsString()) nt.title       = v->AsString();
+                if (const auto* v = item.Find("text");        v && v->IsString()) nt.text        = v->AsString();
+                if (const auto* v = item.Find("x");           v && v->IsNumber()) nt.x           = static_cast<float>(v->AsDouble());
+                if (const auto* v = item.Find("y");           v && v->IsNumber()) nt.y           = static_cast<float>(v->AsDouble());
+                if (const auto* v = item.Find("width");       v && v->IsNumber()) nt.width       = static_cast<float>(v->AsDouble(260.0));
+                if (const auto* v = item.Find("height");      v && v->IsNumber()) nt.height      = static_cast<float>(v->AsDouble(140.0));
+                if (const auto* v = item.Find("color_index"); v && v->IsInt64())  nt.color_index = static_cast<int>(v->AsInt64());
+                if (nt.note_id.empty()) {
+                    nt.note_id = "note_" + std::to_string(next_note_seq_++);
+                }
+                notes.push_back(std::move(nt));
             }
         }
     }

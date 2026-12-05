@@ -105,3 +105,9 @@ target_compile_definitions(test_phase6_extensions PRIVATE
     RPA_MODULES_UI_BIN_DIR="${RPA_MODULES_UI_DIR}"
 )
 add_test(NAME test_phase6_extensions COMMAND test_phase6_extensions)
+
+add_executable(test_ui_theme
+    test_ui_theme/test_ui_theme.cpp
+)
+target_link_libraries(test_ui_theme PRIVATE rpa_ui_theme)
+add_test(NAME test_ui_theme COMMAND test_ui_theme)

@@ -23,6 +23,18 @@ void* RPA_CALL EngineSession::CtxGetCancelEvent(void* ctx) {
     return self ? self->cancel_event_ : nullptr;
 }
 
+void RPA_CALL EngineSession::CtxLog(void* log_ctx, int32_t level, const char* source, const char* message_utf8) {
+    auto* self = static_cast<EngineSession*>(log_ctx);
+    if (!self || !message_utf8) return;
+    std::string nid;
+    {
+        std::lock_guard<std::mutex> lock(self->active_mutex_);
+        nid = self->active_node_id_;
+    }
+    const char* src = !nid.empty() ? nid.c_str() : source;
+    self->EmitEvent(RPA_EVENT_LOG, level, RPA_OK, src, message_utf8);
+}
+
 EngineSession::EngineSession(
     ModuleRegistry*      registry,
     const WorkflowModel* workflow,
@@ -299,6 +311,8 @@ RpaStatus EngineSession::ExecuteExternalNodeRaw(
     exec_ctx.ctx              = this;
     exec_ctx.is_cancelled     = &EngineSession::CtxIsCancelled;
     exec_ctx.get_cancel_event = &EngineSession::CtxGetCancelEvent;
+    exec_ctx.log_fn           = &EngineSession::CtxLog;
+    exec_ctx.log_ctx          = this;
 
     RpaPortValueList in_list{};
     in_list.struct_size = sizeof(RpaPortValueList);
@@ -314,8 +328,9 @@ RpaStatus EngineSession::ExecuteExternalNodeRaw(
 
     {
         std::lock_guard<std::mutex> lock(active_mutex_);
-        active_mod_  = rt.mod;
-        active_inst_ = rt.inst;
+        active_mod_     = rt.mod;
+        active_inst_    = rt.inst;
+        active_node_id_ = wf_->nodes[node_idx].node_id;
     }
 
     RpaStatus st = rt.mod->vtable.instance_execute(
@@ -683,7 +698,13 @@ void EngineSession::RunLoop() {
         }
 
         step_pure_cache.clear();
-        EmitEvent(RPA_EVENT_NODE_FINISHED, RPA_SESSION_RUNNING, step_st, node.node_id.c_str(), nullptr);
+        std::string fin_err_msg;
+        if (step_st != RPA_OK) {
+            std::lock_guard<std::mutex> lock(err_mutex_);
+            fin_err_msg = last_error_.message;
+        }
+        EmitEvent(RPA_EVENT_NODE_FINISHED, RPA_SESSION_RUNNING, step_st, node.node_id.c_str(),
+                  fin_err_msg.empty() ? nullptr : fin_err_msg.c_str());
 
         if (step_st == RPA_ERR_CANCELLED || cancelled_.load(std::memory_order_acquire)) {
             final_status = RPA_ERR_CANCELLED;

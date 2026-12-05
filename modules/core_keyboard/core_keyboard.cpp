@@ -55,6 +55,12 @@ RpaValue MakeStringValue(const char* s) {
     return v;
 }
 
+RpaValue MakeNullValue() {
+    RpaValue v{};
+    v.type_id = RPA_TYPE_NULL;
+    return v;
+}
+
 RpaValue MakeIntValue(int64_t val) {
     RpaValue v{};
     v.type_id = RPA_TYPE_INT64;
@@ -72,7 +78,7 @@ const RpaExecPortDescriptor kExecOut[] = {
 
 const RpaInputPortDescriptor kInputs[] = {
     { "text",        "輸入文字",      RPA_TYPE_STRING, nullptr, 0, 0, {0,0,0}, MakeStringValue(""), "text 模式下要輸入的 UTF-8 文字" },
-    { "interval_ms", "字元間隔 (毫秒)", RPA_TYPE_INT64,  nullptr, 0, 0, {0,0,0}, MakeIntValue(0),     "每個字元之間的延遲毫秒數" }
+    { "interval_ms", "字元間隔 (毫秒)", RPA_TYPE_INT64,  nullptr, 0, 0, {0,0,0}, MakeNullValue(),     "覆寫每個字元之間的延遲毫秒數（未連線則用節點設定）" }
 };
 
 const RpaOutputPortDescriptor kOutputs[] = {

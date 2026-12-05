@@ -43,6 +43,12 @@ void FillExecError(RpaExecResult* exec_result, RpaStatus code, const char* msg) 
     FillErrorInfo(&exec_result->error_info, code, msg);
 }
 
+RpaValue MakeNullValue() {
+    RpaValue val{};
+    val.type_id = RPA_TYPE_NULL;
+    return val;
+}
+
 RpaValue MakeIntValue(int64_t v) {
     RpaValue val{};
     val.type_id = RPA_TYPE_INT64;
@@ -59,7 +65,7 @@ const RpaExecPortDescriptor kExecOut[] = {
 };
 
 const RpaInputPortDescriptor kInputs[] = {
-    { "duration_ms", "延遲時間 (毫秒)", RPA_TYPE_INT64, nullptr, 0, 1, {0,0,0}, MakeIntValue(1000), "等待的毫秒數 (>= 0)" }
+    { "duration_ms", "延遲時間 (毫秒)", RPA_TYPE_INT64, nullptr, 0, 1, {0,0,0}, MakeNullValue(), "覆寫等待毫秒數（未連線且留空時使用節點設定）" }
 };
 
 const RpaOutputPortDescriptor kOutputs[] = {

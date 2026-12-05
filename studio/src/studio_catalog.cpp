@@ -38,6 +38,39 @@ std::string DirPrefixOf(const std::string& path) {
     return (pos == std::string::npos) ? std::string() : path.substr(0, pos + 1);
 }
 
+std::string RpaValueToDefaultJson(const RpaValue& v) {
+    switch (v.type_id) {
+        case RPA_TYPE_BOOL:
+            return rpa::SerializeJson(rpa::JsonValue(v.data.as_bool != 0), false);
+        case RPA_TYPE_INT64:
+            return rpa::SerializeJson(rpa::JsonValue(v.data.as_int), false);
+        case RPA_TYPE_FLOAT64:
+            return rpa::SerializeJson(rpa::JsonValue(v.data.as_float), false);
+        case RPA_TYPE_STRING: {
+            std::string s = (v.data.as_string.data && v.data.as_string.length > 0)
+                ? std::string(v.data.as_string.data, v.data.as_string.length)
+                : std::string();
+            return rpa::SerializeJson(rpa::JsonValue(s), false);
+        }
+        case RPA_TYPE_POINT: {
+            rpa::JsonValue obj = rpa::JsonValue::MakeObject();
+            obj.Set("x", static_cast<int64_t>(v.data.as_point.x));
+            obj.Set("y", static_cast<int64_t>(v.data.as_point.y));
+            return rpa::SerializeJson(obj, false);
+        }
+        case RPA_TYPE_RECT: {
+            rpa::JsonValue obj = rpa::JsonValue::MakeObject();
+            obj.Set("x", static_cast<int64_t>(v.data.as_rect.x));
+            obj.Set("y", static_cast<int64_t>(v.data.as_rect.y));
+            obj.Set("width", static_cast<int64_t>(v.data.as_rect.width));
+            obj.Set("height", static_cast<int64_t>(v.data.as_rect.height));
+            return rpa::SerializeJson(obj, false);
+        }
+        default:
+            return "null";
+    }
+}
+
 } /* namespace */
 
 bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& modules_ui_dir_utf8) {
@@ -81,6 +114,7 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
             spec.version      = std::to_string(d->version.major) + "." +
                                 std::to_string(d->version.minor) + "." +
                                 std::to_string(d->version.patch);
+            spec.description  = SafeStr(d->description);
             spec.node_kind    = d->node_kind;
             spec.is_builtin   = true;
 
@@ -97,7 +131,8 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
                 spec.inputs.push_back({
                     SafeStr(p.port_id), SafeStr(p.display_name), p.data_type,
                     SafeStr(p.custom_type_name), p.custom_type_version,
-                    p.is_required != 0, p.is_required != 0, SafeStr(p.description)
+                    p.is_required != 0, p.is_required != 0,
+                    RpaValueToDefaultJson(p.default_value), SafeStr(p.description)
                 });
             }
             for (size_t k = 0; k < d->output_count && d->output_ports; ++k) {
@@ -105,7 +140,17 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
                 spec.outputs.push_back({
                     SafeStr(p.port_id), SafeStr(p.display_name), p.data_type,
                     SafeStr(p.custom_type_name), p.custom_type_version,
-                    false, p.default_visible != 0, SafeStr(p.description)
+                    false, p.default_visible != 0,
+                    "", SafeStr(p.description)
+                });
+            }
+            for (size_t k = 0; k < d->config_param_count && d->config_params; ++k) {
+                const auto& cp = d->config_params[k];
+                spec.config_params.push_back({
+                    SafeStr(cp.param_id), SafeStr(cp.display_name), cp.data_type,
+                    cp.is_required != 0, cp.bindable_as_input != 0,
+                    RpaValueToDefaultJson(cp.default_value),
+                    SafeStr(cp.constraints_json), SafeStr(cp.description)
                 });
             }
 
@@ -138,6 +183,7 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
             if (const auto* v = root.Find("display_name"); v && v->IsString()) spec.display_name = v->AsString();
             if (const auto* v = root.Find("category");     v && v->IsString()) spec.category     = v->AsString();
             if (const auto* v = root.Find("version");      v && v->IsString()) spec.version      = v->AsString();
+            if (const auto* v = root.Find("description");  v && v->IsString()) spec.description  = v->AsString();
             if (const auto* v = root.Find("node_kind");    v && v->IsString()) spec.node_kind    = ParseNodeKindName(v->AsString());
             spec.is_builtin = false;
             spec.dll_path   = DirPrefixOf(path) + dll_v->AsString();
@@ -175,6 +221,7 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
                     if (const auto* v = item.Find("custom_type_version"); v && v->IsInt64()) p.custom_type_version = static_cast<uint32_t>(v->AsInt64());
                     if (const auto* v = item.Find("is_required"); v && v->IsBool()) p.is_required = v->AsBool();
                     p.default_visible = p.is_required;
+                    if (const auto* v = item.Find("default_value")) p.default_value_json = rpa::SerializeJson(*v, false);
                     if (const auto* v = item.Find("description"); v && v->IsString()) p.description = v->AsString();
                     spec.inputs.push_back(std::move(p));
                 }
@@ -190,6 +237,20 @@ bool NodeCatalog::Load(const std::string& modules_dir_utf8, const std::string& m
                     if (const auto* v = item.Find("default_visible"); v && v->IsBool()) p.default_visible = v->AsBool();
                     if (const auto* v = item.Find("description"); v && v->IsString()) p.description = v->AsString();
                     spec.outputs.push_back(std::move(p));
+                }
+            }
+            if (const auto* arr = root.Find("config_params"); arr && arr->IsArray()) {
+                for (const auto& item : arr->AsArray()) {
+                    ConfigParamSpec cp;
+                    if (const auto* v = item.Find("param_id"); v && v->IsString()) cp.param_id = v->AsString();
+                    if (const auto* v = item.Find("display_name"); v && v->IsString()) cp.display_name = v->AsString();
+                    if (const auto* v = item.Find("data_type"); v && v->IsString()) cp.data_type = ParseDataTypeName(v->AsString());
+                    if (const auto* v = item.Find("is_required"); v && v->IsBool()) cp.is_required = v->AsBool();
+                    if (const auto* v = item.Find("bindable_as_input"); v && v->IsBool()) cp.bindable_as_input = v->AsBool();
+                    if (const auto* v = item.Find("default_value")) cp.default_value_json = rpa::SerializeJson(*v, false);
+                    if (const auto* v = item.Find("constraints")) cp.constraints_json = rpa::SerializeJson(*v, false);
+                    if (const auto* v = item.Find("description"); v && v->IsString()) cp.description = v->AsString();
+                    spec.config_params.push_back(std::move(cp));
                 }
             }
 

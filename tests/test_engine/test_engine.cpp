@@ -353,6 +353,64 @@ RPA_TEST_CASE(cli_rpa_runner_execution) {
     ::_wremove(wtmp.c_str());
 }
 
+struct NodeFinishCapture {
+    bool        got_failed_node_msg = false;
+    std::string captured_msg;
+};
+
+void RPA_CALL Q4EventCb(void* user_data, const RpaEngineEvent* ev) {
+    auto* cap = static_cast<NodeFinishCapture*>(user_data);
+    if (!cap || !ev) return;
+    if (ev->event_type == RPA_EVENT_NODE_FINISHED && ev->status != RPA_OK) {
+        if (ev->message && ev->message[0] != '\0') {
+            cap->got_failed_node_msg = true;
+            cap->captured_msg        = ev->message;
+        }
+    }
+}
+
+RPA_TEST_CASE(q4_node_finished_carries_error_message) {
+    RpaEngineConfig cfg{};
+    cfg.struct_size      = sizeof(RpaEngineConfig);
+    cfg.modules_dir_utf8 = RPA_MODULES_BIN_DIR;
+    RpaEngineHandle eng  = nullptr;
+    RPA_EXPECT_EQ(RpaEngine_Create(&cfg, &eng), RPA_OK);
+
+    const char* wf_json = R"({
+        "nodes": [
+            { "node_id": "s", "module_id": "core.flow.start" },
+            { "node_id": "f", "module_id": "core.flow.for", "input_defaults": { "count": { "type": "Int64", "value": -1 } } },
+            { "node_id": "e", "module_id": "core.flow.end" }
+        ],
+        "flow_edges": [
+            { "from_node": "s", "from_exec_port": "next", "to_node": "f", "to_exec_port": "in" },
+            { "from_node": "f", "from_exec_port": "completed", "to_node": "e", "to_exec_port": "in" }
+        ]
+    })";
+
+    RpaWorkflowHandle wf = nullptr;
+    RpaErrorInfo err{};
+    err.struct_size = sizeof(RpaErrorInfo);
+    RPA_EXPECT_EQ(RpaEngine_LoadWorkflowJson(eng, wf_json, std::strlen(wf_json), &wf, &err), RPA_OK);
+
+    NodeFinishCapture cap{};
+    RpaRunOptions opts{};
+    opts.struct_size     = sizeof(RpaRunOptions);
+    opts.run_async       = 1;
+    opts.event_cb        = &Q4EventCb;
+    opts.event_user_data = &cap;
+
+    RpaSessionHandle sess = nullptr;
+    RPA_EXPECT_EQ(RpaEngine_Start(eng, wf, &opts, &sess, &err), RPA_OK);
+    RpaEngine_Wait(sess, 5000);
+    RPA_EXPECT_TRUE(cap.got_failed_node_msg);
+    RPA_EXPECT_TRUE(!cap.captured_msg.empty());
+
+    RpaEngine_DestroySession(sess);
+    RpaEngine_UnloadWorkflow(wf);
+    RpaEngine_Destroy(eng);
+}
+
 int main() {
     RPA_RUN_TEST(builtin_descriptors_query);
     RPA_RUN_TEST(dual_flow_for_if_compare_var_and_delay);
@@ -360,5 +418,6 @@ int main() {
     RPA_RUN_TEST(on_error_branch_routing);
     RPA_RUN_TEST(async_execution_and_cooperative_cancel);
     RPA_RUN_TEST(cli_rpa_runner_execution);
+    RPA_RUN_TEST(q4_node_finished_carries_error_message);
     RPA_TEST_SUMMARY();
 }

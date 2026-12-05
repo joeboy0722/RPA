@@ -61,6 +61,12 @@ RpaValue MakeIntValue(int64_t val) {
     return v;
 }
 
+RpaValue MakeNullValue() {
+    RpaValue v{};
+    v.type_id = RPA_TYPE_NULL;
+    return v;
+}
+
 RpaValue MakeWindowHandleValue(uint64_t hwnd_val) {
     RpaValue v{};
     v.type_id = RPA_TYPE_WINDOW_HANDLE;
@@ -77,8 +83,8 @@ const RpaExecPortDescriptor kExecOut[] = {
 };
 
 const RpaInputPortDescriptor kInputs[] = {
-    { "region",        "截圖區域", RPA_TYPE_RECT,          nullptr, 0, 0, {0,0,0}, MakeRectValue(0, 0, 0, 0), "寬或高 <= 0 時預設擷取主螢幕或目標視窗" },
-    { "target_window", "目標視窗", RPA_TYPE_WINDOW_HANDLE, nullptr, 0, 0, {0,0,0}, MakeWindowHandleValue(0),    "選填：非 0 時改為擷取指定視窗內容" }
+    { "region",        "截圖區域", RPA_TYPE_RECT,          nullptr, 0, 0, {0,0,0}, MakeNullValue(),            "覆寫截圖區域（未連線且留空時使用節點設定）" },
+    { "target_window", "目標視窗", RPA_TYPE_WINDOW_HANDLE, nullptr, 0, 0, {0,0,0}, MakeWindowHandleValue(0), "選填：非 0 時改為擷取指定視窗內容" }
 };
 
 const RpaOutputPortDescriptor kOutputs[] = {

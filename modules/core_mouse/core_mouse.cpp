@@ -43,6 +43,12 @@ void FillExecError(RpaExecResult* exec_result, RpaStatus code, const char* msg) 
     FillErrorInfo(&exec_result->error_info, code, msg);
 }
 
+RpaValue MakeNullValue() {
+    RpaValue v{};
+    v.type_id = RPA_TYPE_NULL;
+    return v;
+}
+
 RpaValue MakePointValue(int32_t x, int32_t y) {
     RpaValue v{};
     v.type_id = RPA_TYPE_POINT;
@@ -75,7 +81,7 @@ const RpaExecPortDescriptor kExecOut[] = {
 };
 
 const RpaInputPortDescriptor kInputs[] = {
-    { "position", "目標座標", RPA_TYPE_POINT, nullptr, 0, 0, {0,0,0}, MakePointValue(0, 0), "覆寫目標螢幕座標" },
+    { "position", "目標座標", RPA_TYPE_POINT, nullptr, 0, 0, {0,0,0}, MakeNullValue(),      "覆寫目標螢幕座標（未連線則使用節點設定之 X/Y）" },
     { "offset",   "座標偏移", RPA_TYPE_POINT, nullptr, 0, 0, {0,0,0}, MakePointValue(0, 0), "加總至目標座標的偏移量" }
 };
 

@@ -90,6 +90,7 @@ private:
 
     static uint8_t RPA_CALL CtxIsCancelled(void* ctx);
     static void*   RPA_CALL CtxGetCancelEvent(void* ctx);
+    static void    RPA_CALL CtxLog(void* log_ctx, int32_t level, const char* source, const char* message_utf8);
 
     ModuleRegistry*      registry_ = nullptr;
     const WorkflowModel* wf_       = nullptr;
@@ -110,6 +111,7 @@ private:
     std::mutex           active_mutex_;
     LoadedModule*        active_mod_  = nullptr;
     RpaInstanceHandle    active_inst_ = nullptr;
+    std::string          active_node_id_;
 
     mutable std::mutex   err_mutex_;
     RpaErrorInfo         last_error_{};
