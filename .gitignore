@@ -1,0 +1,27 @@
+# 建置輸出目錄
+build/
+out/
+cmake-build-*/
+
+# Visual Studio / IDE 暫存檔
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# 編譯產物與二進位檔案
+*.obj
+*.o
+*.lib
+*.exp
+*.ilk
+*.pdb
+*.dll
+*.exe
+*.manifest.json
+
+# 測試暫存與匯出產物
+*.tmp
+*.log
